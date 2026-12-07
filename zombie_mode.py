@@ -1,3 +1,4 @@
+
 ZOMBIE_IDEOLOGIES = {
     "z_emergency": {
         "name": "Чрезвычайное правительство",
