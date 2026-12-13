@@ -1,11 +1,23 @@
+import math
+
 import pygame
 
-from game.ideology import ideology_branch_locked
+from game.ideology import ideology_branch_locked, validate_development
+from game.world import (
+    BUILDING_KINDS, BUILDING_TYPES,
+    DIVISION_COMPONENT_NAMES, DIVISION_TEMPLATES,
+    FACTORY_LIMIT_PER_PROVINCE,
+    GENERAL_ATTACK_BONUS,
+    GENERAL_COST_MONEY,
+    GENERAL_COST_POLITICAL_POWER,
+    GENERAL_LIMIT,
+    NAVAL_SHIP_TYPES,
+)
 from game.political_courses import (
     course_available, course_branch_locked,
 )
 from game.save_system import SaveSystem
-from game.technology import technology_branch_locked
+from game.technology import technology_bonuses, technology_branch_locked
 from game.emergency_measures import (
     EMERGENCY_MEASURE_TREE, emergency_measure_available,
 )
@@ -13,7 +25,7 @@ from ui.buttons import Button
 from ui.panels import Panel
 from ui.theme import (
     BACKGROUND, BLUE, CARD, CARD_HOVER, EDGE, GOLD, GREEN, MUTED, PANEL_ALT, RED, TEXT,
-    draw_flag, fit_text, font, rounded_panel, section_label, set_scale,
+    draw_flag, fit_text, font, rounded_panel, section_label, set_scale, translate,
 )
 from ui.world_map import WorldMap
 import config
@@ -35,6 +47,10 @@ class GameScreen:
         ("politics", "Политкурсы"),
         ("emergency", "Экстренные меры"),
         ("war", "Война"),
+        ("generals", "Генералы"),
+        ("army", "Дивизии"),
+        ("fleet", "Флот"),
+        ("construction", "Стройка"),
         ("events", "События"),
         ("relations", "Отношения"),
     )
@@ -45,6 +61,13 @@ class GameScreen:
         self.save_system = SaveSystem(config.SAVE_DIR)
         self.world_map = WorldMap(pygame.Rect(0, 0, 1, 1))
         self.world_map.selected_id = world.player_id
+        self.selected_division_ids = []
+        self.selected_ship_id = None
+        self.naval_command_mode = None
+        self.general_selection_id = None
+        self.general_division_scroll = 0
+        self.general_division_content_height = 0
+        self.general_division_viewport = pygame.Rect(0, 0, 0, 0)
         self.selected_id = world.player_id
         self.day_timer = 0.0
         self.auto_skip_news = world.auto_skip_news
@@ -62,9 +85,22 @@ class GameScreen:
         self.relationship_content_height = 0
         self.relationship_content_rect = pygame.Rect(0, 0, 0, 0)
         self.technology_scroll = 0
+        self.technology_scroll_x = 0
+        self.technology_content_width = 0
+        self.technology_zoom = 1.0
+        self._technology_drag_start = None
+        self._technology_drag_scroll = (0, 0)
+        self._technology_drag_moved = False
+        self._technology_text_cache = {}
         self.emergency_scroll = 0
         self.ideology_scroll = 0
         self.politics_scroll = 0
+        self.construction_scroll = 0
+        self.construction_category = "civil_factory"
+        self.construction_viewport = pygame.Rect(0, 0, 0, 0)
+        self.economy_scroll = 0
+        self.economy_content_height = 0
+        self.economy_viewport = pygame.Rect(0, 0, 0, 0)
         self.tree_viewport = pygame.Rect(0, 0, 0, 0)
         self.tree_content_height = 0
         self.tree_button_ids = set()
@@ -72,6 +108,7 @@ class GameScreen:
 
     def resize(self, screen):
         self.screen = screen
+        self._technology_text_cache.clear()
         width, height = screen.get_size()
         set_scale(min(1.1, max(0.9, min(width / 1280, height / 720))))
         self.font = font(17)
@@ -136,6 +173,35 @@ class GameScreen:
             return None
         if (
             event.type == pygame.MOUSEWHEEL
+            and self.active_tab == "economy"
+            and self.economy_viewport.collidepoint(
+                getattr(event, "pos", None) or pygame.mouse.get_pos()
+            )
+        ):
+            max_scroll = max(
+                0, self.economy_content_height - self.economy_viewport.height
+            )
+            self.economy_scroll = max(
+                0, min(max_scroll, self.economy_scroll - event.y * 42)
+            )
+            return None
+        if (
+            event.type == pygame.MOUSEWHEEL
+            and self.active_tab == "construction"
+            and self.construction_viewport.collidepoint(
+                getattr(event, "pos", None) or pygame.mouse.get_pos()
+            )
+        ):
+            queue = self.world.construction_queues.get(
+                self.world.player_id, ()
+            )
+            max_scroll = max(0, len(queue) * 35 - self.construction_viewport.height)
+            self.construction_scroll = max(
+                0, min(max_scroll, self.construction_scroll - event.y * 42)
+            )
+            return None
+        if (
+            event.type == pygame.MOUSEWHEEL
             and self.active_tab == "war"
             and self.war_content_rect.collidepoint(
                 getattr(event, "pos", None) or pygame.mouse.get_pos()
@@ -169,6 +235,27 @@ class GameScreen:
             return None
         if (
             event.type == pygame.MOUSEWHEEL
+            and self.active_tab == "generals"
+            and self.general_selection_id
+            and self.general_division_viewport.collidepoint(
+                getattr(event, "pos", None) or pygame.mouse.get_pos()
+            )
+        ):
+            max_scroll = max(
+                0,
+                self.general_division_content_height
+                - self.general_division_viewport.height,
+            )
+            self.general_division_scroll = max(
+                0,
+                min(
+                    max_scroll,
+                    self.general_division_scroll - event.y * 38,
+                ),
+            )
+            return None
+        if (
+            event.type == pygame.MOUSEWHEEL
             and self.active_tab in (
                 "technology", "ideology", "politics", "emergency"
             )
@@ -176,6 +263,27 @@ class GameScreen:
                 getattr(event, "pos", None) or pygame.mouse.get_pos()
             )
         ):
+            modifiers = getattr(event, "mod", 0)
+            if not modifiers:
+                modifiers = pygame.key.get_mods()
+            if self.active_tab == "technology" and modifiers & pygame.KMOD_CTRL:
+                self._zoom_technology_tree(
+                    1.1 ** max(-3, min(3, event.y)),
+                    getattr(event, "pos", None) or pygame.mouse.get_pos(),
+                )
+                return None
+            if (
+                self.active_tab == "technology"
+                and modifiers & pygame.KMOD_SHIFT
+            ):
+                max_scroll = max(
+                    0, self.technology_content_width - self.tree_viewport.width
+                )
+                self.technology_scroll_x = max(
+                    0,
+                    min(max_scroll, self.technology_scroll_x - event.y * 48),
+                )
+                return None
             scroll = (
                 self.technology_scroll
                 if self.active_tab == "technology"
@@ -199,7 +307,39 @@ class GameScreen:
             else:
                 self.politics_scroll = scroll
             return None
+        if (
+            event.type == pygame.MOUSEBUTTONUP
+            and event.button == 1
+            and self._technology_drag_start is not None
+        ):
+            self._technology_drag_start = None
+            self._technology_drag_moved = False
+            return None
         if event.type == pygame.MOUSEMOTION:
+            if (
+                self.active_tab == "technology"
+                and self._technology_drag_start is not None
+            ):
+                dx = event.pos[0] - self._technology_drag_start[0]
+                dy = event.pos[1] - self._technology_drag_start[1]
+                if abs(dx) >= 4 or abs(dy) >= 4:
+                    self._technology_drag_moved = True
+                if self._technology_drag_moved:
+                    max_scroll_x = max(
+                        0,
+                        self.technology_content_width - self.tree_viewport.width,
+                    )
+                    max_scroll_y = max(
+                        0, self.tree_content_height - self.tree_viewport.height
+                    )
+                    start_x, start_y = self._technology_drag_scroll
+                    self.technology_scroll_x = max(
+                        0, min(max_scroll_x, start_x - dx)
+                    )
+                    self.technology_scroll = max(
+                        0, min(max_scroll_y, start_y - dy)
+                    )
+                    return None
             for button in self.buttons:
                 button.handle_event(event)
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
@@ -215,13 +355,105 @@ class GameScreen:
                     and not button.rect.collidepoint(event.pos)
                 ):
                     continue
+                if (
+                    self.active_tab == "economy"
+                    and self.economy_viewport.colliderect(button.rect)
+                    and not self.economy_viewport.collidepoint(event.pos)
+                ):
+                    continue
                 if button.enabled and button.rect.collidepoint(event.pos):
                     button.handle_event(event)
                     return None
+            if (
+                self.active_tab == "technology"
+                and self.tree_viewport.collidepoint(event.pos)
+            ):
+                self._technology_drag_start = event.pos
+                self._technology_drag_scroll = (
+                    self.technology_scroll_x, self.technology_scroll
+                )
+                self._technology_drag_moved = False
+                return None
 
+        self.world_map.naval_command_mode = self.naval_command_mode
         clicked = self.world_map.handle_event(event, self.world)
         if clicked is not None:
             self.selected_id = clicked
+        player_id = self.world.player_id
+        if self.world_map.clicked_ship_id:
+            self.selected_ship_id = self.world_map.clicked_ship_id
+            self.world_map.selected_ship_id = self.selected_ship_id
+            self.naval_command_mode = None
+            self.active_tab = "fleet"
+        elif self.world_map.ordered_ship_target_cell_id:
+            ship_id = self.selected_ship_id
+            if ship_id:
+                self.perform(lambda: self.world.order_ship(
+                    player_id, ship_id,
+                    self.world_map.ordered_ship_target_cell_id,
+                ))
+            self.naval_command_mode = None
+            self.world_map.naval_command_mode = None
+        elif self.world_map.ordered_ship_target_province_id:
+            ship_id = self.selected_ship_id
+            if ship_id:
+                self.perform(lambda: self.world.land_ship(
+                    player_id, ship_id,
+                    self.world_map.ordered_ship_target_province_id,
+                ))
+            self.naval_command_mode = None
+            self.world_map.naval_command_mode = None
+        if self.world_map.clicked_city_province_id:
+            self.perform(lambda: self.world.set_division_spawn_province(
+                player_id, self.world_map.clicked_city_province_id
+            ))
+            self.world_map.city_spawn_selection_mode = False
+        if self.world_map.clicked_division_province_id:
+            self.selected_division_ids = self.world.division_ids_at(
+                player_id, self.world_map.clicked_division_province_id
+            )
+            self.world_map.selected_division_ids = set(
+                self.selected_division_ids
+            )
+            self.last_message = (
+                f"Выбрано дивизий: {len(self.selected_division_ids)}. "
+                "Перетащите их или щёлкните по провинции назначения."
+            )
+            self.message_ttl = 5
+            self.active_tab = "army"
+        elif self.world_map.ordered_division_target_id:
+            division_ids = self.world.division_ids_at(
+                player_id, self.world_map.ordered_division_source_id
+            )
+            success, _ = self.perform(
+                lambda: self.world.order_divisions(
+                    player_id,
+                    self.world_map.ordered_division_target_id,
+                    division_ids,
+                )
+            )
+            if success:
+                self.selected_division_ids = []
+                self.world_map.selected_division_ids.clear()
+        elif (
+            clicked is not None
+            and not self.world_map.clicked_city_province_id
+            and event.type == pygame.MOUSEBUTTONUP
+            and event.button == 1
+            and self.world_map.selected_province_id
+            and self.world_map.zoom >= self.world_map.province_zoom
+            and self.selected_division_ids
+        ):
+            success, _ = self.perform(
+                lambda: self.world.order_divisions(
+                    player_id,
+                    self.world_map.selected_province_id,
+                    self.selected_division_ids,
+                )
+            )
+            if success:
+                self.selected_division_ids = []
+                self.world_map.selected_division_ids.clear()
 
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_SPACE:
@@ -241,8 +473,22 @@ class GameScreen:
             elif event.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
                 self.world_map.zoom_at(self.map_rect.center, 1 / 1.25)
             elif event.key == pygame.K_ESCAPE:
+                if self.world_map.city_spawn_selection_mode:
+                    self.world_map.city_spawn_selection_mode = False
+                    return None
+                if self.general_selection_id:
+                    self.general_selection_id = None
+                    self.general_division_scroll = 0
+                    return None
+                if self.selected_division_ids:
+                    self.selected_division_ids = []
+                    self.world_map.selected_division_ids.clear()
+                    self.last_message = "Выбор дивизий отменён."
+                    self.message_ttl = 3
+                    return None
                 if self.active_tab in (
-                    "technology", "ideology", "politics", "emergency"
+                    "technology", "ideology", "politics", "emergency",
+                    "army", "fleet",
                 ):
                     self.active_tab = "diplomacy"
                     return None
@@ -290,6 +536,14 @@ class GameScreen:
         elif self.active_tab == "emergency":
             self._draw_emergency_measures_screen(surface)
         else:
+            self.world_map.selected_ship_id = self.selected_ship_id
+            self.world_map.naval_command_mode = self.naval_command_mode
+            self.world_map.show_sea_grid = (
+                self.active_tab == "fleet" or bool(self.naval_command_mode)
+            )
+            self.world_map.selected_division_ids = set(
+                self.selected_division_ids
+            )
             self.world_map.draw(surface, self.world)
             self._draw_left(surface)
             self._draw_right(surface)
@@ -386,6 +640,18 @@ class GameScreen:
             self.world.add_event(message)
         return success, message
 
+    def _resolve_operation(self, attacker_id, defender_id):
+        general = self.world.general_for_target(attacker_id, defender_id)
+        return self.world.resolve_conflict(
+            attacker_id,
+            defender_id,
+            general_id=general["id"] if general else None,
+        )
+
+    def _open_war_tab(self):
+        self.active_tab = "war"
+        return True, "Перейдите на вкладку «Война», чтобы ответить на предложение."
+
     def _draw_top(self, surface):
         pygame.draw.rect(surface, (18, 27, 35), self.top_rect)
         pygame.draw.line(surface, EDGE, (0, self.top_rect.bottom - 1),
@@ -443,8 +709,18 @@ class GameScreen:
         x = self.left_rect.x + 13
         width = self.left_rect.width - 26
         y = self.left_rect.y + 49
-        flag_rect = pygame.Rect(x, y, width, 76)
-        draw_flag(surface, flag_rect, country.id, country.color)
+        report = country.economy_report(
+            self.world.province_count(country.id),
+            len(self.world.wars_for(country.id)),
+            zombie_scenario=self.world.scenario_id == "zombie",
+        )
+        flag_width = min(width, round(76 * 4 / 3))
+        flag_rect = pygame.Rect(
+            x + (width - flag_width) // 2, y, flag_width, 76
+        )
+        draw_flag(
+            surface, flag_rect, country.id, country.color, self.world.scenario_id
+        )
         name_y = flag_rect.bottom + 12
         name = fit_text(surface, country.name, width, 21, TEXT, True)
         surface.blit(name, (x, name_y))
@@ -454,7 +730,7 @@ class GameScreen:
         tiles = [
             ("НАСЕЛЕНИЕ", self._population(country.population)),
             ("РЕГИОНЫ", f"{count:,}"),
-            ("ЭКОНОМИКА", f"{country.economy_level}/10"),
+            ("ЭКОНОМИКА", f"{report['economic_health']:.0f}/100"),
             ("СТАБИЛЬНОСТЬ", f"{country.stability:.0f}%"),
         ]
         tile_width = (width - 7) // 2
@@ -469,11 +745,6 @@ class GameScreen:
             surface.blit(value_surface, (rect.x + 8, rect.y + 24))
         y += tile_height * 2 + 19
 
-        report = country.economy_report(
-            self.world.province_count(country.id),
-            len(self.world.wars_for(country.id)),
-            zombie_scenario=self.world.scenario_id == "zombie",
-        )
         self._draw_meter(surface, x, y, width, "Чистый доход", report["net"], -20, 100,
                          GREEN if report["net"] >= 0 else RED,
                          f"{report['net']:+.1f} / день")
@@ -499,33 +770,13 @@ class GameScreen:
                 surface.blit(region_text, (x, y))
                 y += 24
 
-        y = max(y + 5, self.left_rect.y + self.left_rect.height - 192)
-        section_label(surface, "Развитие государства", (x, y))
-        y += 24
-        player_selected = country.id == self.world.player_id
-        investments = (
-            ("industry", f"Завод  −${country.investment_cost('industry')}"),
-            ("economy", f"Экономика  −${country.investment_cost('economy')}"),
-            ("infrastructure", f"Инфраструктура  −${country.investment_cost('infrastructure')}"),
-            ("farms", f"Фермы  −${country.investment_cost('farms')}"),
-            ("power", f"Энергия  −${country.investment_cost('power')}"),
-            ("military", f"Армия  −${country.investment_cost('military')}"),
-        )
-        button_gap = 6
-        button_width = (width - button_gap) // 2
-        for index, (kind, label) in enumerate(investments):
-            column, row = index % 2, index // 2
-            rect = pygame.Rect(x + column * (button_width + button_gap),
-                               y + row * 34, button_width, 29)
-            self.add_button(
-                rect, label,
-                lambda value=kind: self.perform(
-                    lambda: self.world.countries[self.world.player_id].invest(value),
-                    log_success=True,
-                ),
-                enabled=player_selected,
-                size=11,
-            )
+        y = max(y + 5, self.left_rect.y + self.left_rect.height - 75)
+        section_label(surface, "Развитие: отдельные стройки по регионам", (x, y))
+        y += 22
+        surface.blit(font(10).render(
+            "Выберите провинцию на карте и откройте вкладку «Стройка».",
+            True, MUTED,
+        ), (x, y))
 
     @staticmethod
     def _population(value):
@@ -572,6 +823,15 @@ class GameScreen:
             self.right_rect.width - 20, self.right_rect.bottom - content_y - 10,
         )
         self.war_content_rect = content
+        if self.active_tab == "economy":
+            self.economy_viewport = content
+            self.economy_scroll = min(
+                self.economy_scroll,
+                max(
+                    0,
+                    self.economy_content_height - content.height,
+                ),
+            )
         if self.active_tab == "war" and self.war_scroll_country != country.id:
             self.war_scroll = 0
             self.war_content_height = 0
@@ -590,7 +850,7 @@ class GameScreen:
         if self.message_ttl > 0:
             message = fit_text(surface, self.last_message, content.width, 12, GOLD)
             surface.blit(message, (content.x + 2, content.y + 2))
-            content_y += 23
+        content_y += 23
 
         if self.active_tab == "diplomacy":
             self._draw_diplomacy(surface, country, content_y)
@@ -600,6 +860,15 @@ class GameScreen:
             self._draw_ideology_screen(surface)
         elif self.active_tab == "war":
             self._draw_war(surface, country, content_y)
+        elif self.active_tab == "army":
+            self._draw_army_tab(surface, content_y)
+        elif self.active_tab == "fleet":
+            self._draw_fleet_tab(surface, country, content_y, content)
+        elif self.active_tab == "construction":
+            self.construction_viewport = content
+            self._draw_construction_tab(surface, content_y, content)
+        elif self.active_tab == "generals":
+            self._draw_generals(surface, content_y, content)
         elif self.active_tab == "relations":
             self._draw_relationships(surface, content_y, content)
         else:
@@ -680,7 +949,7 @@ class GameScreen:
                 peace_action = lambda: self.world.withdraw_peace_offer(war.id, player.id)
             elif offer["recipient"] == player.id:
                 peace_text = "Ответить на предложение"
-                peace_action = lambda: setattr(self, "active_tab", "war")
+                peace_action = self._open_war_tab
             else:
                 peace_text = "Мирное предложение активно"
                 peace_action = lambda: (False, "Предложение адресовано другому государству")
@@ -712,11 +981,15 @@ class GameScreen:
             button_y += 47
             self.add_button(
                 (x, button_y, width, 38), "Провести операцию  −120",
-                lambda: self.perform(lambda: self.world.resolve_conflict(player.id, country.id)),
+                lambda: self.perform(
+                    lambda: self._resolve_operation(player.id, country.id)
+                ),
                 color=(69, 47, 45),
             )
 
     def _draw_economy(self, surface, country, y):
+        start_y = y
+        y -= self.economy_scroll
         x, width = self.right_rect.x + 14, self.right_rect.width - 28
         report = country.economy_report(
             self.world.province_count(country.id),
@@ -726,6 +999,7 @@ class GameScreen:
         section_label(surface, "Экономика государства", (x, y + 3))
         y += 29
         rows = (
+            ("Состояние экономики", f"{report['economic_health']:.0f}/100"),
             ("Производство", f"{report['output']:.1f}"),
             (f"Налоги · {country.tax_rate}%", f"+{report['taxes']:.1f} / день"),
             ("Содержание", f"−{report['upkeep']:.1f} / день"),
@@ -736,36 +1010,240 @@ class GameScreen:
             ("Недовольство", f"{country.unrest:.0f}%"),
         )
         for label, value in rows:
-            surface.blit(font(12).render(label, True, MUTED), (x, y))
-            value_surface = fit_text(surface, value, width * 0.48, 12, TEXT, True)
+            surface.blit(font(11).render(label, True, MUTED), (x, y))
+            value_surface = fit_text(surface, value, width * 0.48, 11, TEXT, True)
             surface.blit(value_surface, (x + width - value_surface.get_width(), y))
-            y += 28
+            y += 24
         y += 6
         player_selected = country.id == self.world.player_id
         half = (width - 6) // 2
-        self.add_button((x, y, half, 34), "Налог  −1%",
-                        lambda: self.change_tax(-1), enabled=player_selected)
-        self.add_button((x + half + 6, y, half, 34), "Налог  +1%",
-                        lambda: self.change_tax(1), enabled=player_selected)
+        if pygame.Rect(x, y, half, 34).colliderect(self.economy_viewport):
+            self.add_button((x, y, half, 34), "Налог  −1%",
+                            lambda: self.change_tax(-1), enabled=player_selected)
+        if pygame.Rect(x + half + 6, y, half, 34).colliderect(self.economy_viewport):
+            self.add_button((x + half + 6, y, half, 34), "Налог  +1%",
+                            lambda: self.change_tax(1), enabled=player_selected)
         y += 47
         relief_cost = self.world.unrest_relief_cost(country.id)
+        relief_rect = pygame.Rect(x, y, width, 34)
+        if relief_rect.colliderect(self.economy_viewport):
+            self.add_button(
+                relief_rect,
+                f"Снизить недовольство на 2%  ·  ${relief_cost}",
+                lambda: self.perform(
+                    lambda: self.world.reduce_unrest(self.world.player_id)
+                ),
+                enabled=(
+                    player_selected and country.unrest >= 2
+                    and country.money >= relief_cost
+                ),
+                color=(55, 66, 53),
+                size=10,
+            )
+        y += 40
+        surface.blit(font(10).render(
+            "Дефицит ресурсов, война и низкая стабильность ухудшают экономику.",
+            True, MUTED
+        ), (x, y))
+        self.economy_content_height = y - start_y + self.economy_scroll
+
+    def _draw_construction_tab(self, surface, y, viewport):
+        x, width = viewport.x + 5, viewport.width - 14
+        player = self.world.countries[self.world.player_id]
+        province_id = self.world_map.selected_province_id
+        province = self.world.provinces_by_id.get(province_id)
+        if province:
+            owner = self.world.countries.get(province.owner)
+            owner_name = owner.name if owner else province.owner
+            city = self.world.cities_by_province.get(province.id)
+            city_status = (
+                f"город: {city['name']}"
+                if city else "заводы здесь недоступны"
+            )
+            surface.blit(fit_text(
+                surface,
+                f"{province.name} · {city_status} · владелец: {owner_name}",
+                width, 13, GOLD, True,
+            ), (x, y))
+            y += 22
+        else:
+            surface.blit(fit_text(
+                surface,
+                "Приблизьте карту и выберите провинцию для строительства.",
+                width, 11, MUTED,
+            ), (x, y))
+            y += 20
+
+        labels = {
+            "civil_factory": "Гражд. завод",
+            "military_factory": "Воен. завод",
+            "infrastructure": "Инфраструктура",
+            "farm": "Ферма",
+            "power_plant": "Электростанция",
+            "port": "Порт",
+            "shipyard": "Верфь",
+        }
+        gap = 4
+        button_width = (width - gap) // 2
+        button_height = 27
+        for index, kind in enumerate(BUILDING_KINDS):
+            column, row = index % 2, index // 2
+            rect = pygame.Rect(
+                x + column * (button_width + gap),
+                y + row * (button_height + gap),
+                button_width, button_height,
+            )
+            self.add_button(
+                rect, labels[kind],
+                lambda value=kind: setattr(
+                    self, "construction_category", value
+                ),
+                color=(70, 61, 43)
+                if self.construction_category == kind else CARD,
+                size=10,
+            )
+        y += ((len(BUILDING_KINDS) + 1) // 2) * (button_height + gap) + 7
+
+        kind = self.construction_category
+        definition = BUILDING_TYPES[kind]
+        existing = province.buildings.get(kind, 0) if province else 0
+        surface.blit(font(13, True).render(
+            f"{definition['name']} · построено: {existing}",
+            True, TEXT,
+        ), (x, y))
+        y += 19
+        surface.blit(fit_text(
+            surface, definition["effect"], width, 10, MUTED,
+        ), (x, y))
+        y += 19
+        factory_count = 0
+        queued_factory_count = 0
+        if province:
+            factory_count = sum(
+                province.buildings.get(factory_kind, 0)
+                for factory_kind in ("civil_factory", "military_factory")
+            )
+            queued_factory_count = sum(
+                1 for order in self.world.construction_queues.get(
+                    player.id, ()
+                )
+                if order.get("province_id") == province.id
+                and BUILDING_TYPES.get(order.get("kind"), {}).get("factory")
+            )
+        if definition.get("factory"):
+            factory_limit = (
+                FACTORY_LIMIT_PER_PROVINCE
+                + max(
+                    0,
+                    int(technology_bonuses(player.techs).get(
+                        "factory_capacity", 0
+                    )),
+                )
+            )
+            factory_status = (
+                f"Заводы в городе: {factory_count}/{factory_limit}"
+                + (
+                    f" · в очереди: {queued_factory_count}"
+                    if queued_factory_count else ""
+                )
+            )
+            surface.blit(
+                fit_text(surface, factory_status, width, 10, MUTED),
+                (x, y),
+            )
+            y += 17
+        building_effects = technology_bonuses(player.techs)
+        cost = math.ceil(
+            definition["cost"]
+            * max(0.5, 1 + building_effects.get("building_cost", 0))
+        )
+        construction_speed = max(
+            0.5, 1 + building_effects.get("construction_speed", 0)
+        )
+        days = max(
+            1, math.ceil(definition["days"] / construction_speed)
+        )
+        cost_text = f"${cost} · {days} дн."
         self.add_button(
-            (x, y, width, 34),
-            f"Снизить недовольство на 2%  ·  ${relief_cost}",
+            (x, y, width, 32),
+            f"Построить · {cost_text}",
             lambda: self.perform(
-                lambda: self.world.reduce_unrest(self.world.player_id)
+                lambda: self.world.queue_building(
+                    self.world.player_id,
+                    province.id if province else "",
+                    kind,
+                ),
+                log_success=True,
             ),
-            enabled=(
-                player_selected and country.unrest >= 2
-                and country.money >= relief_cost
+            enabled=bool(
+                province
+                and province.owner == player.id
+                and (
+                    not definition.get("factory")
+                    or self.world.is_city_province(province.id)
+                )
             ),
-            color=(55, 66, 53),
+            color=(53, 69, 54),
             size=10,
         )
         y += 40
-        surface.blit(font(10).render(
-            "Высокие налоги и усталость от войны снижают стабильность.", True, MUTED
-        ), (x, y))
+
+        section_label(surface, "Очереди строительства по городам", (x, y))
+        y += 22
+        orders = self.world.construction_queues.get(player.id, ())
+        if not orders:
+            surface.blit(font(10).render(
+                "Очередь пуста", True, MUTED,
+            ), (x, y))
+            self.construction_viewport = pygame.Rect(
+                x, y, width, max(1, viewport.bottom - y)
+            )
+            return
+        self.construction_viewport = pygame.Rect(
+            x, y, width, max(1, viewport.bottom - y)
+        )
+        previous_clip = surface.get_clip()
+        surface.set_clip(self.construction_viewport)
+        offset_y = y - self.construction_scroll
+        first_order_by_city = {}
+        for order in orders:
+            first_order_by_city.setdefault(order.get("province_id"), order)
+        for order in orders:
+            if offset_y + 32 >= y and offset_y <= viewport.bottom:
+                queued_province = self.world.provinces_by_id.get(
+                    order["province_id"]
+                )
+                queued_city = self.world.cities_by_province.get(
+                    order["province_id"], {}
+                )
+                queued_name = queued_city.get(
+                    "name",
+                    queued_province.name if queued_province else "Регион",
+                )
+                building_name = BUILDING_TYPES[order["kind"]]["name"]
+                remaining = order["remaining_days"]
+                total = order["total_days"]
+                status = (
+                    f"{remaining}/{total} дн. осталось"
+                    if first_order_by_city.get(
+                        order.get("province_id")
+                    ) is order
+                    else f"ожидает · {remaining} дн."
+                )
+                title = fit_text(
+                    surface, f"{building_name} · {queued_name}",
+                    width * 0.65, 10, TEXT, True,
+                )
+                surface.blit(title, (x, offset_y))
+                status_surface = fit_text(
+                    surface, status, width * 0.33, 9, MUTED,
+                )
+                surface.blit(
+                    status_surface,
+                    (viewport.right - status_surface.get_width() - 7, offset_y + 13),
+                )
+            offset_y += 35
+        surface.set_clip(previous_clip)
 
     def change_tax(self, adjustment):
         country = self.world.countries[self.world.player_id]
@@ -841,7 +1319,13 @@ class GameScreen:
             )
             self.add_button(
                 (rect.x + 8, rect.bottom - 24, rect.width - 16, 19),
-                "ВЫБРАНО" if selected else "ОТКРЫТЬ ВЕТКУ",
+                (
+                    "ДЕЙСТВУЕТ"
+                    if selected and country.ideology == option_id
+                    else "ПРОСМОТР"
+                    if selected
+                    else "ОТКРЫТЬ ВЕТКУ"
+                ),
                 lambda value=option_id: self._select_ideology(value),
                 color=(64, 71, 57) if selected else None,
                 size=9,
@@ -923,10 +1407,11 @@ class GameScreen:
             if not rect.colliderect(self.tree_viewport):
                 continue
             researched = node["id"] in country.ideology_upgrades
-            unlocked = all(
-                required in country.ideology_upgrades
-                for required in node["requires"]
-            )
+            missing_requirements = [
+                required for required in node["requires"]
+                if required not in country.ideology_upgrades
+            ]
+            unlocked = not missing_requirements
             branch_locked = ideology_branch_locked(
                 country.ideology_upgrades, ideology_id, node["id"]
             )
@@ -937,10 +1422,9 @@ class GameScreen:
             )
             current_branch = country.ideology == ideology_id
             affordable = country.political_power >= node["cost"]
+            can_develop, _ = validate_development(country, node["id"])
             available = (
-                current_branch and unlocked and affordable
-                and not researched and not branch_locked
-                and not active_upgrade
+                can_develop and not active_upgrade
             )
             fill = (
                 (43, 64, 54) if researched
@@ -961,10 +1445,16 @@ class GameScreen:
             )
             requirement_text = (
                 "Начальная ступень" if not node["requires"]
-                else "Требует: " + ", ".join(names[item] for item in node["requires"])
+                else "Осталось изучить: "
+                + ", ".join(names[item] for item in missing_requirements)
+                if missing_requirements
+                else "Все предыдущие уровни изучены"
             )
             surface.blit(
-                fit_text(surface, requirement_text, rect.width - 18, 9, MUTED),
+                fit_text(
+                    surface, requirement_text, rect.width - 18, 9,
+                    GREEN if not missing_requirements else MUTED,
+                ),
                 (rect.x + 9, rect.y + 50),
             )
             label = (
@@ -972,9 +1462,15 @@ class GameScreen:
                 else f"ИЗУЧАЕТСЯ · {active_upgrade['remaining_days']} дн."
                 if is_active
                 else "ВЫБРАНА ДРУГАЯ ВЕТКА" if branch_locked
-                else f"ИЗУЧИТЬ  ·  {node['cost']} ПС" if current_branch and unlocked
-                else "СНАЧАЛА ПРЕДЫДУЩИЙ УРОВЕНЬ" if current_branch
-                else "НУЖНО ПРИНЯТЬ ИДЕОЛОГИЮ"
+                else f"ПРИНЯТЬ: {ideology['name'].upper()}"
+                if not current_branch
+                else "СНАЧАЛА ИЗУЧИТЬ ПРЕДЫДУЩИЕ УРОВНИ"
+                if missing_requirements
+                else "ЗАВЕРШИТЕ ТЕКУЩУЮ ПРОКАЧКУ"
+                if active_upgrade
+                else f"НУЖНО {node['cost']} ПС"
+                if not affordable
+                else f"ИЗУЧИТЬ  ·  {node['cost']} ПС"
             )
             button_rect = pygame.Rect(
                 rect.x + 8, rect.bottom - 29, rect.width - 16, 22
@@ -1020,29 +1516,136 @@ class GameScreen:
             (track.x, thumb_y, track.width, thumb_height), border_radius=2,
         )
 
+    def _technology_text_lines(
+        self, text, max_width, size, color, max_lines=1, bold=False,
+    ):
+        translated = translate(text)
+        key = (translated, max_width, size, color, max_lines, bold)
+        cached = self._technology_text_cache.get(key)
+        if cached is not None:
+            return cached
+
+        typeface = font(size, bold)
+        lines = []
+        current = ""
+        for word in translated.split():
+            candidate = f"{current} {word}".strip()
+            if typeface.size(candidate)[0] <= max_width:
+                current = candidate
+            elif current:
+                lines.append(current)
+                current = word
+            else:
+                current = word
+        if current:
+            lines.append(current)
+        if len(lines) > max_lines:
+            lines = lines[:max_lines]
+            last_line = lines[-1]
+            while last_line and typeface.size(last_line + "…")[0] > max_width:
+                last_line = last_line[:-1]
+            lines[-1] = last_line.rstrip() + "…"
+
+        rendered = tuple(
+            typeface.render(line, True, color) for line in lines
+        )
+        self._technology_text_cache[key] = rendered
+        return rendered
+
+    def _zoom_technology_tree(self, factor, anchor):
+        old_zoom = self.technology_zoom
+        new_zoom = max(0.65, min(1.5, old_zoom * factor))
+        if (
+            new_zoom == old_zoom
+            or not self.tree_viewport.width
+            or not self.technology_content_width
+            or not self.tree_content_height
+        ):
+            return
+
+        anchor_x, anchor_y = anchor
+        viewport_x = anchor_x - self.tree_viewport.x
+        viewport_y = anchor_y - self.tree_viewport.y
+        old_alignment_x = max(
+            0, (self.tree_viewport.width - self.technology_content_width) // 2
+        )
+        content_x = (
+            viewport_x - old_alignment_x + self.technology_scroll_x
+        ) / old_zoom
+        content_y = (viewport_y + self.technology_scroll) / old_zoom
+        new_content_width = round(
+            self.technology_content_width / old_zoom * new_zoom
+        )
+        new_content_height = round(
+            self.tree_content_height / old_zoom * new_zoom
+        )
+        new_alignment_x = max(
+            0, (self.tree_viewport.width - new_content_width) // 2
+        )
+
+        self.technology_zoom = new_zoom
+        self.technology_content_width = new_content_width
+        self.tree_content_height = new_content_height
+        self.technology_scroll_x = max(
+            0,
+            min(
+                new_content_width - self.tree_viewport.width,
+                round(
+                    new_alignment_x + content_x * new_zoom - viewport_x
+                ),
+            ),
+        )
+        self.technology_scroll = max(
+            0,
+            min(
+                new_content_height - self.tree_viewport.height,
+                round(content_y * new_zoom - viewport_y),
+            ),
+        )
+        self._technology_text_cache.clear()
+
     def _draw_politics_screen(self, surface):
         country = self.world.countries[self.world.player_id]
         courses = self.world.political_courses_for(country.id)
         body = pygame.Rect(12, 74, surface.get_width() - 24, surface.get_height() - 150)
         rounded_panel(surface, body, (20, 30, 38), EDGE, 8)
-        section_label(surface, "Политические курсы и национальные приоритеты",
+        section_label(surface, "Дерево национальных приоритетов",
                       (body.x + 20, body.y + 16), 14)
         active = country.active_political_course
+        active_focus = next(
+            (item for item in courses if active and item["id"] == active["id"]),
+            None,
+        )
         active_name = (
-            next(
-                item["name"] for item in courses
-                if item["id"] == active["id"]
-            )
-            if active else "нет"
+            active_focus["name"] if active_focus else "нет"
+        )
+        completed_count = sum(
+            item["id"] in country.political_policies for item in courses
         )
         status = font(11).render(
-            f"Лидер: {country.leader}  ·  Курс: {active_name}"
+            f"Лидер: {country.leader}  ·  Приоритет: {active_name}"
             + (f" ({active['remaining_days']} дн.)" if active else "")
+            + f"  ·  Завершено: {completed_count}/{len(courses)}"
             + f"  ·  Политическая сила: {country.political_power:.1f}"
             + f"  ·  Казна: ${country.money:,.0f}",
             True, MUTED,
         )
         surface.blit(status, (body.x + 20, body.y + 42))
+        progress_rect = pygame.Rect(
+            body.x + 20, body.y + 61, body.width - 40, 5
+        )
+        pygame.draw.rect(surface, (39, 51, 59), progress_rect, border_radius=3)
+        if active and active_focus:
+            total_days = max(
+                1, active.get("total_days", active_focus["days"])
+            )
+            progress = 1 - active["remaining_days"] / total_days
+            progress_rect.width = max(
+                1, round(progress_rect.width * max(0, min(1, progress)))
+            )
+            pygame.draw.rect(
+                surface, GOLD, progress_rect, border_radius=3
+            )
         self.add_button(
             (body.right - 126, body.y + 13, 106, 34),
             "НАЗАД",
@@ -1092,13 +1695,16 @@ class GameScreen:
                 continue
             completed = item["id"] in country.political_policies
             is_active = bool(active and active["id"] == item["id"])
+            another_active = bool(active and not is_active)
             locked_by_choice = course_branch_locked(
                 country.political_policies, item["id"]
             )
+            missing_requirements = [
+                req for req in item["requires"]
+                if req not in country.political_policies
+            ]
             available = (
                 course_available(self.world, country, item["id"])
-                and country.money >= item["cost"]
-                and country.political_power >= item["political_power"]
             )
             fill = (
                 (43, 64, 54) if completed
@@ -1121,22 +1727,31 @@ class GameScreen:
                 (rect.x + 9, rect.y + 29),
             )
             requirement_text = (
-                "Начальный курс" if not item["requires"]
-                else "Нужно завершить: "
-                + ", ".join(names[req] for req in item["requires"])
+                "Начальный приоритет" if not item["requires"]
+                else "Осталось: "
+                + ", ".join(names[req] for req in missing_requirements)
+                if missing_requirements
+                else "Все требования выполнены"
             )
+            if item.get("min_unrest"):
+                requirement_text += (
+                    f" · недовольство ≥ {item['min_unrest']}%"
+                )
+            if item.get("min_territories"):
+                requirement_text += (
+                    f" · территорий ≥ {item['min_territories']}"
+                )
+            if item.get("requires_no_wars"):
+                requirement_text += " · только в мирное время"
             if item.get("min_year"):
                 requirement_text += f" · не ранее {item['min_year']} г."
             surface.blit(
                 fit_text(surface, requirement_text, rect.width - 18, 8, MUTED),
                 (rect.x + 9, rect.y + 54),
             )
-            cost_text = (
-                f"${item['cost']}  ·  {item['political_power']} ПС"
-                f"  ·  {item['days']} дн."
-            )
+            duration_text = f"{item['days']} дн."
             surface.blit(
-                fit_text(surface, cost_text, rect.width - 18, 9, TEXT),
+                fit_text(surface, duration_text, rect.width - 18, 9, TEXT),
                 (rect.x + 9, rect.y + 72),
             )
             button_rect = pygame.Rect(
@@ -1148,9 +1763,15 @@ class GameScreen:
                 "ЗАВЕРШЕНО" if completed
                 else f"В ПРОЦЕССЕ · {active['remaining_days']} ДН."
                 if is_active
+                else "ЗАВЕРШИТЕ ТЕКУЩИЙ ПРИОРИТЕТ"
+                if another_active
                 else "ВЫБРАНА ДРУГАЯ ВЕТКА" if locked_by_choice
-                else "НАЧАТЬ КУРС" if available
-                else "НЕДОСТУПНО"
+                else f"ОЖИДАЕТ: {names[missing_requirements[0]]}"
+                if missing_requirements
+                else f"ОТКРОЕТСЯ В {item['min_year']} Г."
+                if item.get("min_year") and self.world.year < item["min_year"]
+                else "НАЧАТЬ ПРИОРИТЕТ" if available
+                else "ПРОВЕРЬТЕ УСЛОВИЯ"
             )
             button = self.add_button(
                 button_rect,
@@ -1176,16 +1797,22 @@ class GameScreen:
         tech_tree = self.world.technology_tree_for(country.id)
         body = pygame.Rect(12, 74, surface.get_width() - 24, surface.get_height() - 150)
         rounded_panel(surface, body, (20, 30, 38), EDGE, 8)
-        section_label(surface, "Дерево исследований", (body.x + 20, body.y + 16), 14)
+        section_label(surface, "Дерево исследований", (body.x + 20, body.y + 16), 16)
         research = country.economy_report(
             zombie_scenario=self.world.scenario_id == "zombie"
         )["research"]
-        stats = font(11).render(
+        stats = font(12).render(
             f"{country.research_points:.1f} очков  ·  +{research:.2f} в день  ·  "
             f"{len(country.techs)}/{len(tech_tree)} технологий",
             True, MUTED,
         )
         surface.blit(stats, (body.x + 20, body.y + 42))
+        hint = font(9).render(
+            "ЛКМ + перетаскивание · Ctrl+колёсико — масштаб · "
+            "Shift+колёсико — горизонтально",
+            True, MUTED,
+        )
+        surface.blit(hint, (body.x + 20, body.y + 57))
         self.add_button(
             (body.right - 126, body.y + 16, 106, 34),
             "НАЗАД",
@@ -1196,17 +1823,28 @@ class GameScreen:
 
         columns = max(node["position"][0] for node in tech_tree) + 1
         rows = max(node["position"][1] for node in tech_tree) + 1
-        column_gap = 12
-        node_width = min(
-            340,
-            (body.width - 48 - column_gap * (columns - 1)) // columns,
+        zoom = self.technology_zoom
+        column_gap = max(8, round(24 * zoom))
+        node_width = round(
+            min(300, max(240, round(body.width * 0.20))) * zoom
         )
-        node_height = 100
-        row_gap = 16
+        node_height = round(160 * zoom)
+        row_gap = max(6, round(18 * zoom))
         tree_width = columns * node_width + (columns - 1) * column_gap
-        tree_x = body.centerx - tree_width // 2
         self.tree_viewport = pygame.Rect(
             body.x + 12, body.y + 72, body.width - 24, body.height - 90
+        )
+        self.technology_content_width = tree_width
+        max_scroll_x = max(
+            0, self.technology_content_width - self.tree_viewport.width
+        )
+        self.technology_scroll_x = max(
+            0, min(self.technology_scroll_x, max_scroll_x)
+        )
+        tree_x = (
+            self.tree_viewport.x
+            + max(0, (self.tree_viewport.width - tree_width) // 2)
+            - self.technology_scroll_x
         )
         self.tree_content_height = rows * node_height + (rows - 1) * row_gap
         max_scroll = max(
@@ -1219,8 +1857,13 @@ class GameScreen:
         rectangles = {}
         for node in tech_tree:
             column, row = node["position"]
+            x = (
+                tree_x + (tree_width - node_width) // 2
+                if node.get("national_root")
+                else tree_x + column * (node_width + column_gap)
+            )
             rectangles[node["id"]] = pygame.Rect(
-                tree_x + column * (node_width + column_gap),
+                x,
                 tree_y + row * (node_height + row_gap),
                 node_width,
                 node_height,
@@ -1228,9 +1871,81 @@ class GameScreen:
 
         previous_clip = surface.get_clip()
         surface.set_clip(self.tree_viewport)
+        national_root = next(
+            (node for node in tech_tree if node.get("national_root")), None
+        )
+        branch_roots = [
+            node for node in tech_tree
+            if node.get("national_branch_root")
+        ]
+        if national_root and branch_roots:
+            root_rect = rectangles[national_root["id"]]
+            branch_centers = [
+                rectangles[node["id"]].centerx for node in branch_roots
+            ]
+            trunk_y = root_rect.bottom + (node_height + row_gap) // 2
+            line_color = (
+                (112, 151, 125)
+                if national_root["id"] in country.techs
+                else (66, 83, 91)
+            )
+            root_center = root_rect.centerx
+            pygame.draw.line(
+                surface, line_color,
+                root_rect.midbottom, (root_center, trunk_y),
+                max(1, round(2 * zoom)),
+            )
+            pygame.draw.line(
+                surface, line_color,
+                (min(branch_centers), trunk_y),
+                (max(branch_centers), trunk_y), max(1, round(2 * zoom)),
+            )
+            for node in branch_roots:
+                rect = rectangles[node["id"]]
+                branch_color = (
+                    (112, 151, 125)
+                    if node["id"] in country.techs else line_color
+                )
+                pygame.draw.line(
+                    surface, branch_color,
+                    (rect.centerx, trunk_y), rect.midtop,
+                    max(1, round(2 * zoom)),
+                )
+                label_width = min(
+                    node_width - round(8 * zoom),
+                    font(max(9, round(9 * zoom)), True).size(
+                        node["short"]
+                    )[0] + round(12 * zoom),
+                )
+                label_rect = pygame.Rect(
+                    rect.centerx - label_width // 2,
+                    trunk_y - round(10 * zoom),
+                    label_width,
+                    max(14, round(20 * zoom)),
+                )
+                pygame.draw.rect(
+                    surface, (29, 42, 49), label_rect, border_radius=5
+                )
+                label = fit_text(
+                    surface, node["short"], label_width - round(8 * zoom),
+                    max(9, round(9 * zoom)),
+                    TEXT if node["id"] in country.techs else MUTED, True,
+                )
+                surface.blit(
+                    label,
+                    (
+                        label_rect.x + round(4 * zoom),
+                        label_rect.y + round(4 * zoom),
+                    ),
+                )
         for node in tech_tree:
             target_rect = rectangles[node["id"]]
             for requirement in node["requires"]:
+                if (
+                    national_root
+                    and requirement == national_root["id"]
+                ):
+                    continue
                 source_rect = rectangles[requirement]
                 line_color = (
                     (112, 151, 125)
@@ -1238,7 +1953,8 @@ class GameScreen:
                 )
                 pygame.draw.line(
                     surface, line_color,
-                    source_rect.midbottom, target_rect.midtop, 2,
+                    source_rect.midbottom, target_rect.midtop,
+                    max(1, round(2 * zoom)),
                 )
 
         names = {node["id"]: node["short"] for node in tech_tree}
@@ -1255,6 +1971,8 @@ class GameScreen:
             affordable = (
                 country.money >= node["cost"]
                 and country.research_points >= node["points"]
+                and country.political_power
+                >= node.get("political_power_cost", 0)
             )
             is_active = (
                 active_upgrade.get("kind") == "technology"
@@ -1272,29 +1990,68 @@ class GameScreen:
                 else (25, 34, 41)
             )
             border = GREEN if researched else GOLD if available else EDGE
-            rounded_panel(surface, rect, fill, border, 7)
-            surface.blit(
-                fit_text(surface, node["name"], rect.width - 16, 12, TEXT, True),
-                (rect.x + 8, rect.y + 6),
+            rounded_panel(surface, rect, fill, border, max(4, round(7 * zoom)))
+            for line in self._technology_text_lines(
+                node["name"], rect.width - round(16 * zoom),
+                max(9, round(15 * zoom)), TEXT, bold=True,
+            ):
+                surface.blit(
+                    line,
+                    (rect.x + round(8 * zoom), rect.y + round(8 * zoom)),
+                )
+            for line_index, line in enumerate(
+                self._technology_text_lines(
+                    node["effect"], rect.width - round(16 * zoom),
+                    max(9, round(12 * zoom)), MUTED, max_lines=3,
+                )
+            ):
+                surface.blit(
+                    line, (
+                        rect.x + round(8 * zoom),
+                        rect.y + round(34 * zoom)
+                        + line_index * round(15 * zoom),
+                    )
+                )
+            requirement_text = (
+                "Направление" if node.get("national_branch_root")
+                else "Основа" if not node["requires"]
+                else "Требует: " + ", ".join(
+                    names[required] for required in node["requires"]
+                )
             )
-            surface.blit(
-                fit_text(surface, node["effect"], rect.width - 16, 10, MUTED),
-                (rect.x + 8, rect.y + 27),
+            for line_index, line in enumerate(
+                self._technology_text_lines(
+                    requirement_text, rect.width - round(16 * zoom),
+                    max(9, round(10 * zoom)), MUTED,
+                    max_lines=2,
+                )
+            ):
+                surface.blit(
+                    line, (
+                        rect.x + round(8 * zoom),
+                        rect.y + round(82 * zoom)
+                        + line_index * round(13 * zoom),
+                    )
+                )
+            political_power_cost = node.get("political_power_cost", 0)
+            cost_text = f"${node['cost']} · {node['points']} оч."
+            if political_power_cost:
+                cost_text += f" · {political_power_cost} ПВ"
+            cost = self._technology_text_lines(
+                cost_text, rect.width - round(16 * zoom),
+                max(9, round(10 * zoom)),
+                TEXT if available else MUTED, bold=True,
             )
-            requirement_text = "Основа" if not node["requires"] else "Требует: " + ", ".join(
-                names[required] for required in node["requires"]
-            )
-            surface.blit(
-                fit_text(surface, requirement_text, rect.width - 16, 9, MUTED),
-                (rect.x + 8, rect.y + 45),
-            )
-            cost = font(9, True).render(
-                f"${node['cost']}  ·  {node['points']} оч.",
-                True, TEXT if available else MUTED,
-            )
-            surface.blit(cost, (rect.x + 8, rect.y + 62))
+            if cost:
+                surface.blit(
+                    cost[0],
+                    (rect.x + round(8 * zoom), rect.y + round(112 * zoom)),
+                )
             button_rect = pygame.Rect(
-                rect.x + 7, rect.bottom - 27, rect.width - 14, 21
+                rect.x + round(8 * zoom),
+                rect.bottom - round(28 * zoom),
+                rect.width - round(16 * zoom),
+                max(18, round(22 * zoom)),
             )
             if not self.tree_viewport.contains(button_rect):
                 continue
@@ -1305,6 +2062,8 @@ class GameScreen:
                     else f"ИЗУЧАЕТСЯ · {active_upgrade['remaining_days']} дн."
                     if is_active
                     else "ДРУГАЯ ВЕТКА ВЫБРАНА" if branch_locked
+                    else "НЕ ХВАТАЕТ РЕСУРСОВ"
+                    if unlocked and not affordable
                     else "ИЗУЧАТЬ" if unlocked
                     else "ЗАБЛОКИРОВАНО"
                 ),
@@ -1312,7 +2071,7 @@ class GameScreen:
                     lambda: self.world.research_technology(self.world.player_id, value)
                 ),
                 enabled=available,
-                size=9,
+                size=max(9, round(10 * zoom)),
             )
             self.tree_button_ids.add(id(button))
         surface.set_clip(previous_clip)
@@ -1320,6 +2079,27 @@ class GameScreen:
             surface, self.tree_viewport, self.tree_content_height,
             self.technology_scroll,
         )
+        if max_scroll_x:
+            track = pygame.Rect(
+                self.tree_viewport.x,
+                self.tree_viewport.bottom - 4,
+                self.tree_viewport.width,
+                3,
+            )
+            thumb_width = max(
+                36,
+                round(track.width * self.tree_viewport.width / tree_width),
+            )
+            thumb_x = track.x + round(
+                (track.width - thumb_width)
+                * self.technology_scroll_x / max_scroll_x
+            )
+            pygame.draw.rect(surface, (49, 63, 70), track, border_radius=2)
+            pygame.draw.rect(
+                surface, (174, 137, 80),
+                (thumb_x, track.y, thumb_width, track.height),
+                border_radius=2,
+            )
 
     def _draw_emergency_measures_screen(self, surface):
         country = self.world.countries[self.world.player_id]
@@ -1479,6 +2259,324 @@ class GameScreen:
             self.emergency_scroll,
         )
 
+    def _draw_generals(self, surface, y, viewport):
+        player = self.world.countries[self.world.player_id]
+        x = self.right_rect.x + 14
+        width = self.right_rect.width - 28
+        if self.general_selection_id:
+            self._draw_general_division_selector(
+                surface, player, y, viewport
+            )
+            return
+
+        section_label(surface, "Командиры армии", (x, y + 3))
+        y += 27
+
+        count = len(player.generals)
+        share = self.world.general_army_share(player.id)
+        assigned_army = round(player.army_size * share)
+        summary = fit_text(
+            surface,
+            f"Доля армии: {share:.0%} · {assigned_army:,} чел.  ·  "
+            f"Бонус атаки: +{GENERAL_ATTACK_BONUS:.0%}",
+            width,
+            10,
+            MUTED,
+        )
+        surface.blit(summary, (x, y))
+        y += 23
+
+        can_recruit = (
+            count < GENERAL_LIMIT
+            and player.money >= GENERAL_COST_MONEY
+            and player.political_power >= GENERAL_COST_POLITICAL_POWER
+            and not player.is_defeated
+        )
+        self.add_button(
+            (x, y, width, 34),
+            (
+                f"Нанять генерала  ·  ${GENERAL_COST_MONEY:,}  ·  "
+                f"{GENERAL_COST_POLITICAL_POWER} ПС"
+            ).replace(",", " "),
+            lambda: self.perform(
+                lambda: self.world.recruit_general(player.id),
+                log_success=True,
+            ),
+            enabled=can_recruit,
+            color=CARD_HOVER,
+            size=10,
+        )
+        y += 43
+
+        selected_target = self.world.countries.get(self.selected_id)
+        for general in player.generals:
+            if y + 88 > viewport.bottom:
+                break
+            card = pygame.Rect(x, y, width, 84)
+            rounded_panel(surface, card, PANEL_ALT, EDGE, 6)
+            name = fit_text(
+                surface,
+                general["name"],
+                width - 16,
+                12,
+                TEXT,
+                True,
+            )
+            surface.blit(name, (card.x + 8, card.y + 5))
+
+            target_id = general.get("target_id")
+            target = self.world.countries.get(target_id)
+            target_name = target.name if target else "Цель не назначена"
+            surface.blit(
+                fit_text(
+                    surface, f"Цель: {target_name}", width - 16, 10, MUTED
+                ),
+                (card.x + 8, card.y + 24),
+            )
+            at_war = bool(target and self.world.war_between(player.id, target.id))
+            has_front = bool(
+                at_war and self.world.can_attack(player.id, target.id)
+            )
+            status = (
+                "Автоматические операции включены"
+                if has_front and player.money >= 120
+                else "Нужно 120 денег для операции"
+                if has_front
+                else "Война идёт, но фронта нет"
+                if at_war
+                else "Ожидает начала войны"
+                if target
+                else "Выберите страну на карте"
+            )
+            surface.blit(
+                fit_text(surface, status, width - 128, 9, GOLD),
+                (card.x + 8, card.y + 41),
+            )
+            assigned_divisions = general.get("division_ids")
+            division_label = (
+                "Состав · выбрать"
+                if assigned_divisions is None
+                else f"Состав · {len(assigned_divisions)}"
+            )
+            self.add_button(
+                (card.right - 120, card.y + 39, 112, 18),
+                division_label,
+                lambda general_id=general["id"]:
+                    self._open_general_division_selector(general_id),
+                size=8,
+            )
+
+            already_assigned = bool(
+                selected_target
+                and any(
+                    item["id"] != general["id"]
+                    and item.get("target_id") == selected_target.id
+                    for item in player.generals
+                )
+            )
+            can_assign = bool(
+                selected_target
+                and selected_target.id != player.id
+                and not selected_target.is_defeated
+                and not already_assigned
+                and target_id != selected_target.id
+            )
+            target_id_to_assign = (
+                selected_target.id if selected_target else None
+            )
+            self.add_button(
+                (card.right - 150, card.bottom - 24, 142, 20),
+                "Назначить выбранную страну",
+                lambda general_id=general["id"], target_id=target_id_to_assign:
+                    self.perform(
+                        lambda: self.world.assign_general_target(
+                            player.id, general_id, target_id
+                        ),
+                        log_success=True,
+                    ),
+                enabled=can_assign,
+                size=8,
+            )
+            self.add_button(
+                (card.x + 8, card.bottom - 24, 104, 20),
+                "Расформировать",
+                lambda general_id=general["id"]: self.perform(
+                    lambda: self.world.dismiss_general(
+                        player.id, general_id
+                    ),
+                    log_success=True,
+                ),
+                size=8,
+            )
+            y += 90
+
+        if not player.generals:
+            surface.blit(
+                fit_text(
+                    surface,
+                    "Наймите генерала, чтобы распределить армию и назначить цель.",
+                    width,
+                    10,
+                    MUTED,
+                ),
+                (x, y + 4),
+            )
+
+    def _open_general_division_selector(self, general_id):
+        self.general_selection_id = general_id
+        self.general_division_scroll = 0
+
+    def _toggle_general_division(
+        self, country_id, general_id, division_id
+    ):
+        country = self.world.countries[country_id]
+        general = next(
+            (item for item in country.generals if item["id"] == general_id),
+            None,
+        )
+        if not general:
+            return
+        selected_ids = list(general.get("division_ids") or ())
+        if division_id in selected_ids:
+            selected_ids.remove(division_id)
+        else:
+            selected_ids.append(division_id)
+        self.perform(
+            lambda: self.world.assign_general_divisions(
+                country_id, general_id, selected_ids
+            )
+        )
+
+    def _draw_general_division_selector(
+        self, surface, player, y, viewport
+    ):
+        general = next(
+            (
+                item for item in player.generals
+                if item["id"] == self.general_selection_id
+            ),
+            None,
+        )
+        if not general:
+            self.general_selection_id = None
+            return
+
+        x = viewport.x + 4
+        width = viewport.width - 12
+        section_label(surface, f"Состав · {general['name']}", (x, y + 3))
+        self.add_button(
+            (viewport.right - 91, y, 82, 21),
+            "Назад",
+            lambda: setattr(self, "general_selection_id", None),
+            size=9,
+        )
+        y += 27
+        target = self.world.countries.get(general.get("target_id"))
+        target_name = target.name if target else "цель пока не назначена"
+        assigned_ids = set(general.get("division_ids") or ())
+        surface.blit(
+            fit_text(
+                surface,
+                f"Отметьте части для автоматических атак против {target_name}. "
+                f"Выбрано: {len(assigned_ids)}",
+                width,
+                10,
+                MUTED,
+            ),
+            (x, y),
+        )
+        y += 23
+
+        divisions = sorted(
+            (
+                (division_id, stack)
+                for division_id, stack in self.world.division_stacks.items()
+                if stack.get("country_id") == player.id
+            ),
+            key=lambda item: (
+                self.world.provinces_by_id.get(
+                    item[1].get("province_id")
+                ).name
+                if self.world.provinces_by_id.get(
+                    item[1].get("province_id")
+                ) else "",
+                item[0],
+            ),
+        )
+        row_height = 31
+        self.general_division_content_height = len(divisions) * row_height
+        self.general_division_viewport = pygame.Rect(
+            x,
+            y,
+            width,
+            max(0, viewport.bottom - y - 2),
+        )
+        max_scroll = max(
+            0,
+            self.general_division_content_height
+            - self.general_division_viewport.height,
+        )
+        self.general_division_scroll = min(
+            self.general_division_scroll, max_scroll
+        )
+        list_viewport = self.general_division_viewport
+        previous_clip = surface.get_clip()
+        surface.set_clip(list_viewport)
+        first_index = self.general_division_scroll // row_height
+        last_index = min(
+            len(divisions),
+            math.ceil(
+                (self.general_division_scroll + list_viewport.height)
+                / row_height
+            ),
+        )
+        for index in range(first_index, last_index):
+            division_id, stack = divisions[index]
+            row_y = (
+                list_viewport.y + index * row_height
+                - self.general_division_scroll
+            )
+            province = self.world.provinces_by_id.get(
+                stack.get("province_id")
+            )
+            province_name = province.name if province else "неизвестно"
+            unit_name = self.world.division_model_name(
+                player.id, stack.get("unit_type", "infantry")
+            )
+            checked = division_id in assigned_ids
+            other_general = next(
+                (
+                    item for item in player.generals
+                    if item["id"] != general["id"]
+                    and division_id in (item.get("division_ids") or ())
+                ),
+                None,
+            )
+            label = (
+                f"[{'x' if checked else ' '}] {unit_name} · "
+                f"{province_name}"
+            )
+            if other_general:
+                label += f" · {other_general['name']}"
+            self.add_button(
+                (x, row_y, width - 6, 28),
+                label,
+                lambda division_id=division_id:
+                    self._toggle_general_division(
+                        player.id, general["id"], division_id
+                    ),
+                enabled=checked or other_general is None,
+                color=(59, 73, 56) if checked else CARD,
+                size=9,
+            )
+        surface.set_clip(previous_clip)
+        self._draw_tree_scrollbar(
+            surface,
+            list_viewport,
+            self.general_division_content_height,
+            self.general_division_scroll,
+        )
+
     def _draw_war(self, surface, country, y):
         viewport = self.war_content_rect
         max_scroll = max(0, self.war_content_height - viewport.height)
@@ -1511,6 +2609,395 @@ class GameScreen:
                 hint, (viewport.right - hint.get_width() - 11, viewport.bottom - 12)
             )
         return bottom
+
+    def _draw_army_tab(self, surface, y):
+        country_id = self.world.player_id
+        country = self.world.countries[country_id]
+        x = self.right_rect.x + 14
+        width = self.right_rect.width - 28
+        section_label(surface, "Резерв компонентов", (x, y))
+        y += 24
+        if self.world.is_winter():
+            winter_note = font(9, True).render(
+                "ЗИМА: атака −15% · движение медленнее",
+                True, BLUE,
+            )
+            surface.blit(winter_note, (x, y))
+            y += 16
+        components = [
+            ("Личный состав", country.manpower_reserve),
+            *(
+                (DIVISION_COMPONENT_NAMES[key], value)
+                for key, value in country.equipment_stock.items()
+            ),
+        ]
+        for label, amount in components:
+            surface.blit(font(10).render(label, True, MUTED), (x, y))
+            value = f"{amount:,.0f}".replace(",", " ")
+            value_surface = font(10, True).render(value, True, TEXT)
+            surface.blit(value_surface, (x + width - value_surface.get_width(), y))
+            y += 17
+
+        y += 5
+        section_label(surface, "Подготовка", (x, y))
+        y += 22
+        for unit_type, label in (
+            ("infantry", "Пехота"),
+            ("armor", "Танки"),
+        ):
+            queue = country.training_queues[unit_type]
+            if queue:
+                order = queue[0]
+                name = self.world.division_model_name(
+                    country_id, unit_type
+                )
+                status = (
+                    f"{label} · {name}: "
+                    f"{order.get('remaining_days', 0)} дн. "
+                    f"({len(queue)} в очереди)"
+                )
+            else:
+                status = f"{label} · очередь пуста"
+            surface.blit(
+                fit_text(surface, status, width, 9, TEXT), (x, y)
+            )
+            y += 17
+
+        spawn_province_id = self.world.division_spawn_provinces.get(
+            country_id, self.world.capital_provinces.get(country_id)
+        )
+        spawn_city = self.world.cities_by_province.get(
+            spawn_province_id, {}
+        )
+        spawn_label = spawn_city.get("name", "столица")
+        selecting_spawn = self.world_map.city_spawn_selection_mode
+        self.add_button(
+            (x, y, width, 27),
+            (
+                "Отмена выбора города"
+                if selecting_spawn else f"Спавн: {spawn_label} · выбрать город"
+            ),
+            lambda: setattr(
+                self.world_map,
+                "city_spawn_selection_mode",
+                not self.world_map.city_spawn_selection_mode,
+            ),
+            enabled=bool(self.world._city_provinces_for_country(country_id)),
+            size=9,
+        )
+        y += 32
+
+        if self.selected_division_ids:
+            section_label(
+                surface, f"Выбрано дивизий · {len(self.selected_division_ids)}",
+                (x, y),
+            )
+            y += 22
+            for division_id in self.selected_division_ids[:3]:
+                stats = self.world.division_stats(division_id)
+                if not stats:
+                    continue
+                surface.blit(
+                    fit_text(surface, stats["name"], width, 10, TEXT, True),
+                    (x, y),
+                )
+                y += 16
+                combat = (
+                    f"Атака {stats['attack']:.1f} · "
+                    f"Оборона {stats['defense']:.1f}"
+                )
+                surface.blit(
+                    font(10).render(combat, True, GOLD), (x, y)
+                )
+                y += 15
+                condition = (
+                    f"Здоровье {stats['health']:.0f}/"
+                    f"{stats['max_health']:.0f} · "
+                    f"оснащение {stats['equipment']:.0f}%"
+                )
+                surface.blit(
+                    font(9).render(condition, True, MUTED), (x, y)
+                )
+                y += 14
+                combat_status = (
+                    f"снабжение {stats['supply']:.0f}% · "
+                    f"окопы {stats['entrenchment'] * 100:.0f}%"
+                )
+                surface.blit(
+                    font(9).render(combat_status, True, MUTED), (x, y)
+                )
+                y += 20
+                components = stats["components"]
+                requirements = stats["required_components"]
+                component_text = (
+                    f"Личный состав {components['manpower']:,.0f}/"
+                    f"{requirements['manpower']:,.0f} · "
+                    f"винтовки {components['rifles']:,.0f}/"
+                    f"{requirements['rifles']:,.0f}"
+                ).replace(",", " ")
+                surface.blit(
+                    fit_text(surface, component_text, width, 8, MUTED),
+                    (x, y),
+                )
+                y += 13
+                equipment_text = " · ".join(
+                    f"{label} {components[key]:,.0f}/{requirements[key]:,.0f}"
+                    for key, label in (
+                        ("support", "снар."),
+                        ("artillery", "арт."),
+                        ("tanks", "танки"),
+                    )
+                ).replace(",", " ")
+                surface.blit(
+                    fit_text(surface, equipment_text, width, 8, MUTED),
+                    (x, y),
+                )
+                y += 17
+            if len(self.selected_division_ids) > 3:
+                surface.blit(
+                    font(9).render(
+                        f"И ещё {len(self.selected_division_ids) - 3} див.",
+                        True, MUTED,
+                    ),
+                    (x, y),
+                )
+                y += 17
+        else:
+            surface.blit(
+                fit_text(
+                    surface, "Щёлкните по маркеру дивизии на карте, "
+                    "чтобы посмотреть её параметры.",
+                    width, 10, MUTED,
+                ),
+                (x, y),
+            )
+            y += 34
+
+        button_y = max(y + 4, self.war_content_rect.bottom - 72)
+        gap = 6
+        button_width = (width - gap) // 2
+        for index, unit_type in enumerate(("infantry", "armor")):
+            template = DIVISION_TEMPLATES[unit_type]
+            if unit_type == "armor":
+                label = (
+                    f"Танки · ${template['cost']}"
+                    if self.world._division_type_unlocked(country, unit_type)
+                    else "Танки · изучить"
+                )
+            else:
+                label = f"Пехота · ${template['cost']}"
+            self.add_button(
+                (x + index * (button_width + gap), button_y, button_width, 32),
+                label,
+                lambda value=unit_type: self.perform(
+                    lambda: self.world.recruit_division(country_id, value)
+                ),
+                enabled=self.world.can_recruit_division(country_id, unit_type),
+                size=9,
+            )
+        surface.blit(
+            font(8).render(
+                "Подготовка: пехота 45 дн. · танки 90 дн.",
+                True, MUTED,
+            ),
+            (x, button_y + 36),
+        )
+
+    def _draw_fleet_tab(self, surface, country, y, content):
+        player_id = self.world.player_id
+        player = self.world.countries[player_id]
+        x = content.x + 4
+        width = content.width - 18
+        if country.id != player_id:
+            section_label(surface, "Управление только своим флотом", (x, y))
+            return
+
+        section_label(surface, "Морские технологии и порты", (x, y))
+        y += 24
+        province_id = self.world_map.selected_province_id
+        province = self.world.provinces_by_id.get(province_id)
+        if province and province.owner == player_id:
+            port_text = (
+                f"Порт: {province.name}"
+                if self.world.province_sea_cells.get(province.id)
+                else f"{province.name}: нет выхода к морю"
+            )
+        else:
+            port_text = "Приблизьте карту и выберите свою прибрежную провинцию"
+        surface.blit(fit_text(surface, port_text, width, 9, MUTED), (x, y))
+        y += 18
+
+        gap = 5
+        button_width = (width - gap) // 2
+        for index, ship_type in enumerate(("transport", "landing_craft")):
+            ship_data = NAVAL_SHIP_TYPES[ship_type]
+            ship_cost = (
+                self.world.ship_cost(player, province, ship_data)
+                if province else ship_data["cost"]
+            )
+            enabled = bool(
+                province
+                and self.world.can_build_ship(
+                    player_id, province.id, ship_type
+                )
+            )
+            self.add_button(
+                (
+                    x + index * (button_width + gap), y,
+                    button_width, 30,
+                ),
+                f"{ship_data['name']} · ${ship_cost}",
+                lambda value=ship_type: self.perform(
+                    lambda: self.world.build_ship(
+                        player_id, province_id, value
+                    )
+                ),
+                enabled=enabled,
+                size=8,
+            )
+        y += 37
+
+        ships = [
+            ship for ship in self.world.ships.values()
+            if ship.get("country_id") == player_id
+        ]
+        section_label(
+            surface, f"Флот · кораблей {len(ships)}", (x, y)
+        )
+        y += 22
+        if not ships:
+            surface.blit(
+                fit_text(
+                    surface, "Изучите морскую технологию и выберите порт.",
+                    width, 9, MUTED,
+                ),
+                (x, y),
+            )
+            y += 17
+        else:
+            row_height = 25
+            list_height = min(len(ships), 4) * row_height
+            for index, ship in enumerate(ships[:4]):
+                ship_id = ship["id"]
+                ship_data = NAVAL_SHIP_TYPES[ship["type"]]
+                cell = self.world.sea_cells.get(ship.get("cell_id"))
+                cell_label = (
+                    f" · море {cell['column'] + 1},{cell['row'] + 1}"
+                    if cell else ""
+                )
+                self.add_button(
+                    (x, y + index * row_height, width, 22),
+                    f"{ship_data['name']} "
+                    f"{len(ship.get('cargo', {}))}/"
+                    f"{self.world.ship_capacity(country, ship_data)}"
+                    f"{cell_label}",
+                    lambda value=ship_id: self._select_ship(value),
+                    color=(
+                        (70, 61, 43)
+                        if ship_id == self.selected_ship_id else CARD
+                    ),
+                    size=8,
+                )
+            y += list_height + 2
+            if len(ships) > 4:
+                surface.blit(
+                    font(8).render(
+                        f"И ещё кораблей: {len(ships) - 4}",
+                        True, MUTED,
+                    ),
+                    (x, y),
+                )
+                y += 14
+
+        ship = self.world.ships.get(self.selected_ship_id)
+        if not ship or ship.get("country_id") != player_id:
+            surface.blit(
+                fit_text(
+                    surface, "Выберите корабль в списке или на карте.",
+                    width, 9, MUTED,
+                ),
+                (x, y + 2),
+            )
+            return
+
+        ship_data = NAVAL_SHIP_TYPES[ship["type"]]
+        y += 4
+        section_label(
+            surface,
+            f"{ship_data['name']} · "
+            f"{len(ship.get('cargo', {}))}/"
+            f"{self.world.ship_capacity(player, ship_data)} див.",
+            (x, y),
+        )
+        y += 23
+        self.add_button(
+            (x, y, button_width, 29),
+            "Переместить",
+            lambda: self._set_naval_command_mode("move"),
+            enabled=True,
+            color=(
+                (70, 61, 43)
+                if self.naval_command_mode == "move" else CARD
+            ),
+            size=9,
+        )
+        self.add_button(
+            (x + button_width + gap, y, button_width, 29),
+            "Высадка",
+            lambda: self._set_naval_command_mode("land"),
+            enabled=bool(ship.get("cargo")),
+            color=(
+                (70, 61, 43)
+                if self.naval_command_mode == "land" else CARD
+            ),
+            size=9,
+        )
+        y += 34
+        self.add_button(
+            (x, y, button_width, 29),
+            f"Корабль ← {len(self.selected_division_ids)} див.",
+            lambda: self.perform(lambda: self.world.order_divisions_to_ship(
+                player_id, ship["id"], self.selected_division_ids
+            )),
+            enabled=bool(self.selected_division_ids),
+            size=8,
+        )
+        target_is_port = bool(
+            province
+            and province.owner == player_id
+            and ship["cell_id"]
+            in self.world.province_sea_cells.get(province.id, ())
+        )
+        self.add_button(
+            (x + button_width + gap, y, button_width, 29),
+            "Высадить",
+            lambda: self.perform(lambda: self.world.unload_ship(
+                player_id, ship["id"], province_id
+            )),
+            enabled=target_is_port and bool(ship.get("cargo")),
+            size=8,
+        )
+        if self.naval_command_mode:
+            hint = (
+                "Щёлкните по морской клетке."
+                if self.naval_command_mode == "move"
+                else "Щёлкните по вражескому побережью."
+            )
+            surface.blit(
+                fit_text(surface, hint, width, 8, GOLD),
+                (x, y + 33),
+            )
+
+    def _select_ship(self, ship_id):
+        self.selected_ship_id = ship_id
+        self.world_map.selected_ship_id = ship_id
+        self.naval_command_mode = None
+        self.world_map.naval_command_mode = None
+
+    def _set_naval_command_mode(self, mode):
+        self.naval_command_mode = mode
+        self.world_map.naval_command_mode = mode
+        self.world_map.show_sea_grid = True
 
     def _draw_war_content(self, surface, country, y):
         x, width = self.right_rect.x + 14, self.right_rect.width - 28
@@ -1628,9 +3115,9 @@ class GameScreen:
                 size=10,
             )
             self.add_button(
-                (x + half + 6, y, half, 34), "Пополнить  −400",
-                lambda: self.perform(lambda: self.world.recruit(player.id)),
-                enabled=self.world.can_recruit(player.id),
+                (x + half + 6, y, half, 34), "Дивизии",
+                lambda: setattr(self, "active_tab", "army"),
+                enabled=True,
                 size=10,
             )
             return y + 34
@@ -1639,7 +3126,6 @@ class GameScreen:
             self.add_button(
                 (x, y, width, 35), "Объявить войну",
                 lambda: self.perform(lambda: self.world.declare_war(player.id, country.id)),
-                enabled=not player.wars and not country.wars,
                 color=(69, 47, 45),
             )
             return y + 35
@@ -1669,7 +3155,9 @@ class GameScreen:
         half = (width - 6) // 2
         self.add_button(
             (x, y, half, 32), "Операция  −120",
-            lambda: self.perform(lambda: self.world.resolve_conflict(player.id, country.id)),
+            lambda: self.perform(
+                lambda: self._resolve_operation(player.id, country.id)
+            ),
             enabled=self.world.can_attack(player.id, country.id) and player.money >= 120,
             color=(69, 47, 45),
             size=10,
@@ -1700,19 +3188,10 @@ class GameScreen:
         )
         y += 36
         self.add_button(
-            (x, y, half, 31), "Репарации",
+            (x, y, width, 31), "Репарации",
             lambda: self.perform(
                 lambda: self.world.offer_peace(player.id, country.id, "reparations")
             ),
-            size=9,
-        )
-        self.add_button(
-            (x + half + 6, y, half, 31), "Капитуляция",
-            lambda: self.perform(
-                lambda: self.world.offer_peace(player.id, country.id, "capitulation")
-            ),
-            enabled=self.world.can_capitulate(war, player.id),
-            color=(69, 47, 45),
             size=9,
         )
         return y + 31

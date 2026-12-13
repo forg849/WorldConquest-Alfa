@@ -12,7 +12,6 @@ class Country:
         "military": 520,
         "farms": 380,
         "power": 460,
-        "economy": 900,
     }
 
     def __init__(self, data):
@@ -22,6 +21,11 @@ class Country:
         self.population = data["population"]
         self.money = data["money"]
         self.economy_level = data.get("economy_level", 1)
+        self.economic_health = data.get(
+            "economic_health",
+            max(0, min(100, 50 + (data.get("food", 50) - 50) * 0.2)),
+        )
+        self.building_effects = {}
         self.stability = data.get("stability", 70)
         self.development = data.get("development", 50)
         self.difficulty = data.get("difficulty", "Normal")
@@ -71,6 +75,7 @@ class Country:
         self.government_support = data.get("government_support", 58)
         self.unrest = data.get("unrest", 0.0)
         self.rebellion_cooldown_until = data.get("rebellion_cooldown_until", 0)
+        self.rebellion_origin = data.get("rebellion_origin")
         self.unrest_relief_count = data.get("unrest_relief_count", 0)
         self.investment_levels = {
             kind: int(level)
@@ -79,9 +84,50 @@ class Country:
         self.recovery_ready_day = data.get("recovery_ready_day", 0)
         self.war_support = data.get("war_support", 65)
         self.war_exhaustion = data.get("war_exhaustion", 0)
+        self.was_aggressor = bool(data.get("was_aggressor", False))
         self.is_defeated = data.get("is_defeated", False)
         self.battle_cooldowns = data.get("battle_cooldowns", {})
         self.recruitment_ready_day = data.get("recruitment_ready_day", 0)
+        default_equipment = {
+            "rifles": self.industry * 30,
+            "support": self.industry * 4,
+            "artillery": self.industry * 2,
+            "tanks": self.industry * 0.5,
+            "supplies": self.industry * 15,
+        }
+        default_equipment.update(data.get("equipment_stock", {}))
+        self.equipment_stock = {
+            component: max(0.0, float(amount))
+            for component, amount in default_equipment.items()
+        }
+        self.manpower_reserve = max(
+            0, int(data.get("manpower_reserve", self.population * 0.001))
+        )
+        queue_types = ("infantry", "armor")
+        saved_queues = data.get("training_queues")
+        self.training_queues = {unit_type: [] for unit_type in queue_types}
+        if isinstance(saved_queues, dict):
+            for unit_type in queue_types:
+                self.training_queues[unit_type] = [
+                    dict(order)
+                    for order in saved_queues.get(unit_type, [])
+                ]
+        else:
+            for order in data.get("training_queue", []):
+                unit_type = order.get("unit_type", "infantry")
+                if unit_type not in self.training_queues:
+                    unit_type = "infantry"
+                self.training_queues[unit_type].append(dict(order))
+        self.division_counter = int(data.get("division_counter", 0))
+        legacy_ready_day = data.get("division_training_ready_day", 0)
+        saved_ready_days = data.get("division_training_ready_days", {})
+        self.division_training_ready_days = {
+            unit_type: saved_ready_days.get(unit_type, legacy_ready_day)
+            for unit_type in queue_types
+        }
+        self.generals = [
+            dict(general) for general in data.get("generals", [])
+        ]
         self.relations = {}
         self.alliance = None
         self.wars = set()
@@ -113,14 +159,6 @@ class Country:
             + emergency_effects.get("military", 0)
             + treaty_effects.get("military", 0)
         )
-        if "military_logistics" in self.techs:
-            strength *= 1.12
-        if "military_doctrine" in self.techs:
-            strength *= 1.08
-        if "tactics" in self.techs:
-            strength *= 1.08
-        if "modern_arms" in self.techs:
-            strength *= 1.15
         strength *= 1 - self.war_exhaustion / 400
         expected_army = max(1, self.population * 0.002)
         strength *= min(1.25, max(0.55, 0.8 + self.army_size / expected_army * 0.25))
@@ -161,7 +199,6 @@ class Country:
             "industry": self.industry >= 100,
             "infrastructure": self.development >= 100,
             "military": self.military >= 100,
-            "economy": self.economy_level >= 10,
         }
         if limits.get(kind, False):
             return False, "Уровень уже максимальный"
@@ -179,8 +216,6 @@ class Country:
             self.farms += 5
         elif kind == "power":
             self.power_plants += 3
-        elif kind == "economy":
-            self.economy_level = min(10, self.economy_level + 1)
         self.investment_levels[kind] = self.investment_levels.get(kind, 0) + 1
         messages = {
             "industry": f"Производственный комплекс построен. Промышленность: {self.industry:.0f}",
@@ -188,34 +223,44 @@ class Country:
             "military": f"Армия усилена до {self.military:.0f}",
             "farms": f"Фермерские хозяйства: {self.farms}",
             "power": f"Электростанции: {self.power_plants}",
-            "economy": f"Уровень экономики: {self.economy_level}/10",
         }
         return True, f"{messages[kind]} (вложено ${cost})"
+
+    def _economic_effects(self):
+        return (
+            ideology_bonuses(self.ideology, self.ideology_upgrades),
+            technology_bonuses(self.techs),
+            political_course_bonuses(self.political_policies),
+            emergency_measure_bonuses(self.emergency_measures),
+            self.treaty_bonuses(),
+        )
 
     def economy_report(
         self, region_count=1, active_wars=0, zombie_scenario=False
     ):
-        ideology_effects = ideology_bonuses(self.ideology, self.ideology_upgrades)
-        technology_effects = technology_bonuses(self.techs)
-        policy_effects = political_course_bonuses(self.political_policies)
-        emergency_effects = emergency_measure_bonuses(self.emergency_measures)
-        treaty_effects = self.treaty_bonuses()
+        return self._economy_report(
+            region_count, active_wars, zombie_scenario,
+            self._economic_effects(),
+        )
+
+    def _economy_report(
+        self, region_count, active_wars, zombie_scenario, effects
+    ):
+        (
+            ideology_effects,
+            technology_effects,
+            policy_effects,
+            emergency_effects,
+            treaty_effects,
+        ) = effects
         population_millions = self.population / 1_000_000
         output = (
-            30 + self.economy_level * 18 + self.industry * 0.9
-            + self.development * 0.35 + population_millions * 0.45
+            42 + self.building_effects.get("port_income", 0)
+            + (self.industry + self.building_effects.get("industry", 0)) * 0.9
+            + (self.development + self.building_effects.get("development", 0)) * 0.35
+            + population_millions * 0.45
             + region_count * 3.4
         )
-        if "administration" in self.techs:
-            output *= 1.08
-        if "trade_network" in self.techs:
-            output *= 1.05
-        if "industrial_trade" in self.techs:
-            output *= 1.08
-        if "global_market" in self.techs:
-            output *= 1.12
-        if "automation" in self.techs:
-            output *= 1.07
         output *= (
             1 + ideology_effects.get("production", 0)
             + technology_effects.get("production", 0)
@@ -230,8 +275,6 @@ class Country:
             - self.unrest * unrest_output_penalty,
         )
         taxes = output * self.tax_rate / 100
-        if "tax_reform" in self.techs:
-            taxes *= 1.1
         taxes *= (
             1 + ideology_effects.get("taxes", 0)
             + technology_effects.get("taxes", 0)
@@ -247,7 +290,7 @@ class Country:
         upkeep = (
             7 + population_millions * 0.025 + military_spending
             + region_count * 0.22 + self.industry * 0.015
-            + self.development * 0.02 + self.economy_level * 0.25
+            + self.development * 0.02
         )
         if self.food < 15 or self.energy < 15:
             taxes *= 0.8
@@ -260,11 +303,13 @@ class Country:
             + treaty_effects.get("upkeep", 0),
         )
         food_balance = (
-            15 + self.development * 0.10 + self.farms * 1.8
+            15 + (self.development + self.building_effects.get("development", 0)) * 0.10
+            + (self.farms + self.building_effects.get("farms", 0)) * 1.8
             - population_millions * 0.45
-        ) / 40
+        ) / 40 + technology_effects.get("food_balance", 0)
         energy_balance = (
-            8 + self.power_plants * 1.8 - self.industry * 0.28
+            8 + (self.power_plants + self.building_effects.get("power_plants", 0)) * 1.8
+            - (self.industry + self.building_effects.get("industry", 0)) * 0.28
             - population_millions * 0.05
         ) / 40
         research = 0.04 + self.development / 100 * 0.16
@@ -274,8 +319,6 @@ class Country:
             1 - self.war_exhaustion * 0.0015
             - self.unrest * unrest_research_penalty,
         )
-        if "education" in self.techs:
-            research *= 1.5
         research *= (
             1 + ideology_effects.get("research", 0)
             + technology_effects.get("research", 0)
@@ -292,12 +335,37 @@ class Country:
             + emergency_effects.get("political_power", 0)
             + treaty_effects.get("political_power", 0)
         )
+        war_efficiency = max(0.55, 1 - self.war_exhaustion * 0.00025)
+        net_before_health = taxes / war_efficiency - upkeep
+        health = max(0, min(
+            100,
+            55 + max(-20, min(15, food_balance * 5))
+            + max(-20, min(15, energy_balance * 5))
+            + max(-15, min(15, net_before_health * 0.25))
+            + self.stability * 0.08 - self.unrest * 0.22
+            - (15 if self.food < 15 else 0)
+            - (15 if self.energy < 15 else 0),
+        ))
+        health = max(
+            0,
+            min(
+                100,
+                health + 100 * technology_effects.get(
+                    "economic_stability", 0
+                ),
+            ),
+        )
+        economic_efficiency = 0.75 + health / 400
+        output *= economic_efficiency
+        taxes *= economic_efficiency
+        taxes += technology_effects.get("daily_income", 0)
         return {
             "output": output,
             "taxes": taxes,
             "upkeep": upkeep,
             "military_spending": military_spending,
             "net": taxes - upkeep,
+            "economic_health": health,
             "food_balance": food_balance,
             "energy_balance": energy_balance,
             "research": research,
@@ -308,25 +376,27 @@ class Country:
         self, rng=None, region_count=1, active_wars=0, zombie_scenario=False
     ):
         rng = rng or random
-        report = self.economy_report(
-            region_count, active_wars, zombie_scenario
+        effects = self._economic_effects()
+        report = self._economy_report(
+            region_count, active_wars, zombie_scenario, effects
         )
         self.money += report["net"]
+        self.economic_health = report["economic_health"]
         self.food = max(0, min(100, self.food + report["food_balance"]))
         self.energy = max(0, min(100, self.energy + report["energy_balance"]))
         self.research_points += report["research"]
         self.political_power += report["political_power"]
-        ideology_effects = ideology_bonuses(self.ideology, self.ideology_upgrades)
-        technology_effects = technology_bonuses(self.techs)
-        policy_effects = political_course_bonuses(self.political_policies)
-        emergency_effects = emergency_measure_bonuses(self.emergency_measures)
-        treaty_effects = self.treaty_bonuses()
+        (
+            ideology_effects,
+            technology_effects,
+            policy_effects,
+            emergency_effects,
+            treaty_effects,
+        ) = effects
         population_growth = (
             1.00002 + self.stability * 0.0000002
             + technology_effects.get("population_growth", 0)
         )
-        if "public_health" in self.techs:
-            population_growth += 0.00001
         self.population = max(100000, int(self.population * population_growth))
         if self.food < 20:
             self.stability = max(0, self.stability - 0.12)
@@ -334,6 +404,8 @@ class Country:
             self.stability = min(100, self.stability + 0.2)
         if self.energy < 15:
             self.stability = max(0, self.stability - 0.08)
+        if self.economic_health < 30:
+            self.stability = max(0, self.stability - 0.06)
         self.stability = max(
             0, min(
                 100, self.stability + ideology_effects.get("stability", 0)
@@ -392,6 +464,7 @@ class Country:
             + max(0, self.war_exhaustion - 25) * (0.0005 if self.wars else 0)
             + max(0, 30 - self.food) * 0.012
             + max(0, 20 - self.energy) * 0.01
+            + max(0, 40 - self.economic_health) * 0.008
             + ideology_effects.get("unrest", 0)
             + technology_effects.get("unrest", 0)
             + policy_effects.get("unrest", 0)
@@ -439,6 +512,7 @@ class Country:
             "id": self.id, "name": self.name, "color": list(self.color),
             "population": self.population, "money": round(self.money, 2),
             "economy_level": self.economy_level, "stability": self.stability,
+            "economic_health": self.economic_health,
             "development": self.development, "difficulty": self.difficulty,
             "strategy": self.strategy, "food": self.food,
             "industry": self.industry, "energy": self.energy,
@@ -462,13 +536,29 @@ class Country:
             "government_support": self.government_support,
             "unrest": self.unrest,
             "rebellion_cooldown_until": self.rebellion_cooldown_until,
+            "rebellion_origin": self.rebellion_origin,
             "unrest_relief_count": self.unrest_relief_count,
             "investment_levels": self.investment_levels,
             "recovery_ready_day": self.recovery_ready_day,
             "is_defeated": self.is_defeated,
+            "was_aggressor": self.was_aggressor,
             "war_support": self.war_support, "war_exhaustion": self.war_exhaustion,
             "battle_cooldowns": self.battle_cooldowns,
             "recruitment_ready_day": self.recruitment_ready_day,
+            "equipment_stock": {
+                component: round(amount, 2)
+                for component, amount in self.equipment_stock.items()
+            },
+            "manpower_reserve": self.manpower_reserve,
+            "training_queues": {
+                unit_type: [dict(order) for order in queue]
+                for unit_type, queue in self.training_queues.items()
+            },
+            "division_counter": self.division_counter,
+            "division_training_ready_days": dict(
+                self.division_training_ready_days
+            ),
+            "generals": [dict(general) for general in self.generals],
             "relations": self.relations, "alliance": self.alliance,
             "wars": list(self.wars), "truce_until": self.truce_until,
             "is_player": self.is_player,

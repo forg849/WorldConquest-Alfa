@@ -23,6 +23,14 @@ class War:
         self.last_ai_operation_day = data.get("last_ai_operation_day")
         self.last_peace_offer_day = data.get("last_peace_offer_day")
         self.peace_offer = data.get("peace_offer")
+        self.peace_offer_days = dict(data.get("peace_offer_days", {}))
+        if not self.peace_offer_days and self.last_peace_offer_day is not None:
+            proposer_id = (
+                self.peace_offer.get("proposer")
+                if self.peace_offer else None
+            )
+            if proposer_id:
+                self.peace_offer_days[proposer_id] = self.last_peace_offer_day
         self.casualties = dict(data.get("casualties", {}))
         self.occupied_regions = list(data.get("occupied_regions", []))
         self.settlement = data.get("settlement")
@@ -58,6 +66,7 @@ class War:
             "last_ai_operation_day": self.last_ai_operation_day,
             "last_peace_offer_day": self.last_peace_offer_day,
             "peace_offer": self.peace_offer,
+            "peace_offer_days": self.peace_offer_days,
             "casualties": self.casualties,
             "occupied_regions": self.occupied_regions,
             "settlement": self.settlement,

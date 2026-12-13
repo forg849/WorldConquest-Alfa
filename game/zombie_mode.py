@@ -201,6 +201,14 @@ SURVIVOR_TECH_TREE = (
      "cost": 1900, "points": 52, "requires": ("survivor_rapid_deployment",),
      "effect": "Военная сила +20%, усталость войны растёт быстрее",
      "position": (2, 3), "bonuses": {"military": 0.20, "war_support": 0.04, "unrest": 0.02}},
+    {"id": "survivor_naval_transport", "name": "Морские эвакуационные конвои", "short": "Морской транспорт",
+     "cost": 1250, "points": 34, "requires": ("survivor_network",),
+     "effect": "Открывает строительство транспортных кораблей",
+     "position": (0, 4)},
+    {"id": "survivor_naval_landing_craft", "name": "Десантные суда выживших", "short": "Десантные суда",
+     "cost": 1850, "points": 48, "requires": ("survivor_naval_transport",),
+     "effect": "Открывает корабли увеличенной вместимости",
+     "position": (0, 5)},
 )
 
 

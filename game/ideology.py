@@ -910,8 +910,16 @@ def validate_development(country, doctrine_id, paid=False):
             return False, "Это развитие уже изучено"
         if ideology_branch_locked(country.ideology_upgrades, ideology_id, doctrine_id):
             return False, "Вы уже выбрали другое направление развития"
-        if any(required not in country.ideology_upgrades for required in node["requires"]):
-            return False, "Сначала изучите предыдущий уровень ветки"
+        missing = [
+            required for required in node["requires"]
+            if required not in country.ideology_upgrades
+        ]
+        if missing:
+            names = {item["id"]: item["name"] for item in nodes}
+            return False, (
+                "Сначала изучите предыдущий уровень: "
+                + ", ".join(names[required] for required in missing)
+            )
         if not paid and country.political_power < node["cost"]:
             return False, f"Нужно политической силы: {node['cost']}"
         return True, node

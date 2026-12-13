@@ -1,6 +1,9 @@
 import functools
+import math
+import os
 import pygame
 
+from config import DATA_DIR
 from ui.localization import LocalizedFont, translate
 
 
@@ -48,46 +51,137 @@ def rounded_panel(surface, rect, fill=PANEL, border=EDGE, radius=8, width=1):
         pygame.draw.rect(surface, border, rect, width, border_radius=radius)
 
 
-def draw_flag(surface, rect, country_id, color):
-    flag = pygame.Surface(rect.size)
-    patterns = {
-        "germany": ("h", ((25, 27, 31), (191, 62, 57), (223, 185, 90))),
-        "russia": ("h", ((235, 236, 229), (79, 121, 165), (190, 75, 76))),
-        "france": ("v", ((73, 111, 166), (239, 234, 215), (194, 75, 73))),
-        "italy": ("v", ((82, 147, 103), (239, 234, 215), (190, 75, 76))),
-        "netherlands": ("h", ((177, 69, 68), (239, 234, 215), (63, 103, 151))),
-        "poland": ("h", ((239, 234, 215), (191, 63, 61), (191, 63, 61))),
-        "ukraine": ("h", ((68, 122, 176), (226, 190, 87), (226, 190, 87))),
-        "india": ("h", ((224, 153, 72), (239, 234, 215), (78, 134, 93))),
-        "austria": ("h", ((188, 63, 65), (239, 234, 215), (188, 63, 65))),
-        "hungary": ("h", ((181, 74, 69), (239, 234, 215), (83, 130, 87))),
-    }
-    if country_id in patterns:
-        direction, colors = patterns[country_id]
-        for index, stripe in enumerate(colors):
-            if direction == "h":
-                stripe_rect = pygame.Rect(
-                    0, index * rect.height // 3, rect.width,
-                    (index + 1) * rect.height // 3 - index * rect.height // 3,
-                )
-            else:
-                stripe_rect = pygame.Rect(
-                    index * rect.width // 3, 0,
-                    (index + 1) * rect.width // 3 - index * rect.width // 3, rect.height,
-                )
-            pygame.draw.rect(flag, stripe, stripe_rect)
-    else:
-        pygame.draw.rect(flag, color, flag.get_rect())
-        pygame.draw.rect(
-            flag, (239, 234, 215),
-            pygame.Rect(0, rect.height * 2 // 3, rect.width, rect.height // 3),
+@functools.lru_cache(maxsize=256)
+def _load_flag(country_id):
+    path = os.path.join(DATA_DIR, "flags", f"{country_id}.png")
+    if not os.path.isfile(path):
+        return None
+    return pygame.image.load(path)
+
+
+def _draw_flag_stripes(surface, colors, vertical=False, weights=None):
+    extent = surface.get_width() if vertical else surface.get_height()
+    weights = weights or [1] * len(colors)
+    total_weight = sum(weights)
+    offset = 0
+    for color, weight in zip(colors, weights):
+        next_offset = offset + weight
+        start = round(extent * offset / total_weight)
+        end = round(extent * next_offset / total_weight)
+        rect = (
+            pygame.Rect(start, 0, end - start, surface.get_height())
+            if vertical
+            else pygame.Rect(0, start, surface.get_width(), end - start)
         )
-        emblem = country_id[:3].upper()
-        text = font(15, True).render(emblem, True, (242, 240, 228))
-        flag.blit(text, text.get_rect(center=(rect.width // 2, rect.height // 3)))
-    pygame.draw.rect(flag, (225, 228, 219), flag.get_rect(), 1)
-    surface.blit(flag, rect)
-    pygame.draw.rect(surface, (8, 14, 19), rect, 1)
+        pygame.draw.rect(surface, color, rect)
+        offset = next_offset
+
+
+def _draw_flag_star(surface, center, outer_radius, inner_radius, color):
+    points = []
+    for index in range(10):
+        angle = -math.pi / 2 + index * math.pi / 5
+        radius = outer_radius if index % 2 == 0 else inner_radius
+        points.append((
+            round(center[0] + math.cos(angle) * radius),
+            round(center[1] + math.sin(angle) * radius),
+        ))
+    pygame.draw.polygon(surface, color, points)
+
+
+@functools.lru_cache(maxsize=32)
+def _load_ww1_flag(country_id):
+    width, height = 180, 120
+    surface = pygame.Surface((width, height))
+    # Austria-Hungary had no single national flag; use Habsburg imperial colors.
+    stripe_flags = {
+        "austria": ([(24, 25, 28), (242, 195, 53)], False, None),
+        "belgium": ([(20, 20, 20), (246, 205, 51), (190, 41, 48)], True, None),
+        "france": ([(35, 83, 163), (245, 245, 236), (206, 50, 55)], True, None),
+        "germany": ([(26, 27, 29), (244, 241, 229), (181, 47, 49)], False, None),
+        "italy": ([(48, 132, 79), (245, 245, 236), (191, 47, 51)], True, None),
+        "portugal": ([(13, 105, 62), (195, 41, 46)], True, [2, 3]),
+        "russia": ([(245, 245, 238), (52, 85, 151), (190, 48, 53)], False, None),
+        "spain": ([(186, 39, 43), (243, 197, 50), (186, 39, 43)], False, [1, 2, 1]),
+        "serbia": ([(187, 43, 48), (59, 82, 143), (245, 242, 228)], False, None),
+    }
+    if country_id in stripe_flags:
+        colors, vertical, weights = stripe_flags[country_id]
+        _draw_flag_stripes(surface, colors, vertical, weights)
+        if country_id == "portugal":
+            pygame.draw.circle(surface, (237, 193, 62), (72, height // 2), 18)
+            pygame.draw.ellipse(surface, (193, 41, 46), (65, 47, 15, 26))
+            pygame.draw.rect(surface, (241, 238, 221), (68, 51, 9, 17))
+        return surface
+
+    if country_id == "japan":
+        surface.fill((245, 245, 238))
+        pygame.draw.circle(surface, (183, 41, 48), (width // 2, height // 2), 34)
+        return surface
+
+    if country_id == "turkey":
+        surface.fill((190, 39, 48))
+        pygame.draw.circle(surface, (245, 245, 238), (69, 60), 29)
+        pygame.draw.circle(surface, (190, 39, 48), (82, 52), 24)
+        _draw_flag_star(surface, (111, 43), 12, 5, (245, 245, 238))
+        return surface
+
+    if country_id == "usa":
+        surface.fill((245, 245, 238))
+        stripe_height = height / 13
+        for index in range(13):
+            if index % 2 == 0:
+                pygame.draw.rect(
+                    surface, (183, 43, 48),
+                    (0, round(index * stripe_height), width,
+                     round(stripe_height * (index + 1)) - round(index * stripe_height)),
+                )
+        canton = pygame.Rect(0, 0, 72, round(stripe_height * 7))
+        pygame.draw.rect(surface, (48, 69, 118), canton)
+        for row in range(6):
+            for column in range(8):
+                _draw_flag_star(
+                    surface,
+                    (
+                        round(5 + column * (canton.width - 10) / 7),
+                        round(5 + row * (canton.height - 10) / 5),
+                    ),
+                    3, 1, (245, 245, 238),
+                )
+        return surface
+
+    return None
+
+
+@functools.lru_cache(maxsize=512)
+def _scaled_flag(country_id, size, scenario_id=None):
+    source = _load_ww1_flag(country_id) if scenario_id == "ww1" else None
+    if source is None:
+        source = _load_flag(country_id)
+    return pygame.transform.smoothscale(source, size)
+
+
+def draw_flag(surface, rect, country_id, color, scenario_id=None):
+    pygame.draw.rect(surface, color, rect, border_radius=3)
+    source = _load_ww1_flag(country_id) if scenario_id == "ww1" else None
+    if source is None:
+        source = _load_flag(country_id)
+    if source is None:
+        pygame.draw.rect(surface, (225, 228, 219), rect, 1, border_radius=3)
+        pygame.draw.rect(surface, (8, 14, 19), rect, 1, border_radius=3)
+        return
+
+    scale = min(rect.width / source.get_width(), rect.height / source.get_height())
+    size = (
+        max(1, round(source.get_width() * scale)),
+        max(1, round(source.get_height() * scale)),
+    )
+    flag_rect = pygame.Rect((0, 0), size)
+    flag_rect.center = rect.center
+
+    surface.blit(_scaled_flag(country_id, size, scenario_id), flag_rect)
+    pygame.draw.rect(surface, (225, 228, 219), flag_rect, 1, border_radius=2)
+    pygame.draw.rect(surface, (8, 14, 19), flag_rect, 1, border_radius=2)
 
 
 def section_label(surface, text, position, size=11, color=GOLD):

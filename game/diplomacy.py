@@ -47,10 +47,14 @@ class Diplomacy:
         ca, cb = self.world.countries[a], self.world.countries[b]
         if ca.wars or cb.wars:
             return False, "Нельзя заключить союз во время войны"
-        if ca.alliance == b and cb.alliance == a:
+        ca_alliance = self.world.alliance_partner(a)
+        cb_alliance = self.world.alliance_partner(b)
+        if ca_alliance and ca_alliance.id == b:
             return False, "Союз уже заключён"
-        if ca.alliance or cb.alliance:
-            return False, "Сначала расторгните действующий союз"
+        if ca_alliance:
+            return False, f"Сначала расторгните союз с {ca_alliance.name}"
+        if cb_alliance:
+            return False, f"{cb.name} уже состоит в союзе с {cb_alliance.name}"
         if ca.relations.get(b, 0) < 20:
             return False, "Для союза нужны отношения не ниже +20"
         ca.alliance = b

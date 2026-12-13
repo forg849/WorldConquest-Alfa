@@ -231,7 +231,9 @@ class MainMenu:
         self.background.blit(shade, (0, 0))
 
     def _draw_home(self, surface, width, height):
-        logo = font(12, True).render("STRATEGIC ATLAS  ·  1936 / 2026", True, GOLD)
+        logo = font(12, True).render(
+            "STRATEGIC ATLAS  ·  1914 / 1936 / 2026", True, GOLD
+        )
         surface.blit(logo, logo.get_rect(center=(width // 2, max(74, height // 6))))
         title = font(max(42, min(74, round(width * 0.046))), True).render(
             "WORLD CONQUEST", True, TEXT,
@@ -257,10 +259,10 @@ class MainMenu:
         surface.blit(note, note.get_rect(center=(width // 2, height - 26)))
 
     def _scenario_cards(self, width, height):
-        card_width = min(430, max(190, (width - 72 - 36) // 3))
+        card_width = min(430, max(180, (width - 72 - 54) // 4))
         card_height = 258
         gap = 18
-        total_width = card_width * 3 + gap * 2
+        total_width = card_width * 4 + gap * 3
         start_x = (width - total_width) // 2
         y = max(174, height // 2 - card_height // 2)
         return [
@@ -269,7 +271,9 @@ class MainMenu:
                 pygame.Rect(start_x + index * (card_width + gap), y,
                             card_width, card_height),
             )
-            for index, scenario_id in enumerate(("ww2", "modern", "zombie"))
+            for index, scenario_id in enumerate(
+                ("ww1", "ww2", "modern", "zombie")
+            )
         ]
 
     def _draw_scenarios(self, surface, width, height):
@@ -279,6 +283,10 @@ class MainMenu:
             selected = scenario_id == self.scenario_id
             rounded_panel(surface, rect, (23, 34, 43), GOLD if selected else EDGE, 10, 2)
             metadata = {
+                "ww1": (
+                    (78, 71, 57), "1914", "ПЕРВАЯ МИРОВАЯ",
+                    "Мир 1914 года и исторические границы.\nВы сами решаете судьбу держав.",
+                ),
                 "ww2": (
                     (94, 65, 53), "1936", "ВТОРАЯ МИРОВАЯ",
                     "Межвоенный мир, исторические державы\nи приближённые границы эпохи.",
@@ -350,13 +358,15 @@ class MainMenu:
             pygame.draw.rect(surface, color, (rect.x + 12, rect.y + 13, 5, rect.height - 26),
                              border_radius=3)
             flag_rect = pygame.Rect(rect.right - 58, rect.y + 12, 42, 26)
-            draw_flag(surface, flag_rect, country["id"], color)
+            draw_flag(
+                surface, flag_rect, country["id"], color, self.scenario_id
+            )
             name = fit_text(surface, country["name"], rect.width - 99, 16, TEXT, True)
             surface.blit(name, (rect.x + 27, rect.y + 13))
             population = int(country["population"])
             lines = (
                 f"Население  {self._population(population)}",
-                f"Экономика  {country['economy_level']}/10",
+                f"Промышленность  {country['industry']}/100",
                 f"Сложность  {country['difficulty']}",
             )
             for line_index, text in enumerate(lines):
